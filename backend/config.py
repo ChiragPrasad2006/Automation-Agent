@@ -1,0 +1,192 @@
+"""Application settings and model-profile loading."""
+
+from __future__ import annotations
+
+import os
+from enum import Enum
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+class ProfileKind(str, Enum):
+    LLAMA = "llama"
+    OPENAI_COMPAT = "openai_compat"
+    GEMINI = "gemini"
+
+
+class ModelProfile(BaseModel):
+    """A single selectable model profile (local llama.cpp or cloud)."""
+
+    id: str
+    label: str
+    kind: ProfileKind
+    is_local: bool = False
+    model: str = ""
+    base_url: str = ""
+    api_key: str = ""
+    model_path: str = ""
+    server_path: str = ""
+    host: str = "127.0.0.1"
+    port: int = 8081
+    args: list[str] = Field(default_factory=list)
+    ctx_size: int | None = None
+    kv_cache: str | None = None
+    fallbacks: list[str] = Field(default_factory=list)
+
+    @property
+    def openai_base_url(self) -> str:
+        base = self.base_url.rstrip("/")
+        if not base:
+            return ""
+        if base.endswith("/v1"):
+            return base
+        return f"{base}/v1"
+
+    @property
+    def health_url(self) -> str:
+        return f"http://{self.host}:{self.port}/health"
+
+
+class Settings(BaseSettings):
+    """Runtime settings. Env vars use explicit aliases (see .env.example)."""
+
+    model_config = SettingsConfigDict(
+        env_file=(REPO_ROOT / ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    host: str = Field(default="127.0.0.1", validation_alias="AGENT_HOST")
+    port: int = Field(default=8000, validation_alias="AGENT_PORT")
+    db_path: Path = Field(default=Path("data/local_agent.db"), validation_alias="AGENT_DB_PATH")
+    models_config: Path = Field(
+        default=Path("config/models.yaml"), validation_alias="AGENT_MODELS_CONFIG"
+    )
+    default_profile: str = Field(
+        default="qwen35_9b_q8_64k", validation_alias="AGENT_DEFAULT_PROFILE"
+    )
+    max_steps: int = Field(default=10, validation_alias="AGENT_MAX_STEPS")
+
+    llama_server_path: str = Field(default="", validation_alias="LLAMA_SERVER_PATH")
+    local_gguf_path: str = Field(default="", validation_alias="LOCAL_GGUF_PATH")
+    llama_host: str = Field(default="127.0.0.1", validation_alias="LLAMA_HOST")
+    llama_port: int = Field(default=8081, validation_alias="LLAMA_PORT")
+
+    dsh_api_base_url: str = Field(default="", validation_alias="DSH_API_BASE_URL")
+    dsh_api_key: str = Field(default="", validation_alias="DSH_API_KEY")
+    dsh_model: str = Field(default="deepseek-v4.1-flash", validation_alias="DSH_MODEL")
+
+    gemini_api_key: str = Field(default="", validation_alias="GEMINI_API_KEY")
+    gemini_model: str = Field(default="gemini-2.5-flash", validation_alias="GEMINI_MODEL")
+
+    circuit_breaker_threshold: int = Field(default=3, validation_alias="AGENT_CB_THRESHOLD")
+    circuit_breaker_cooldown: int = Field(default=60, validation_alias="AGENT_CB_COOLDOWN")
+
+    def resolved_db_path(self) -> Path:
+        path = self.db_path
+        if not path.is_absolute():
+            path = REPO_ROOT / path
+        return path
+
+    def resolved_models_config(self) -> Path:
+        path = self.models_config
+        if not path.is_absolute():
+            path = REPO_ROOT / path
+        return path
+
+
+def _env(name: str) -> str:
+    return (os.getenv(name) or "").strip()
+
+
+def _resolve(path_value: str) -> str:
+    if not path_value:
+        return ""
+    return str(Path(path_value).expanduser())
+
+
+def load_profiles(settings: Settings) -> dict[str, ModelProfile]:
+    """Load config/models.yaml and resolve environment-backed fields."""
+    config_path = settings.resolved_models_config()
+    raw: dict[str, Any] = {}
+    if config_path.exists():
+        loaded = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        if isinstance(loaded, dict):
+            raw = loaded
+
+    profiles: dict[str, ModelProfile] = {}
+    for entry in raw.get("profiles") or []:
+        profile_id = str(entry.get("id") or "").strip()
+        if not profile_id:
+            continue
+
+        kind = ProfileKind(str(entry.get("kind") or ProfileKind.OPENAI_COMPAT))
+        is_local = bool(entry.get("is_local", kind is ProfileKind.LLAMA))
+
+        model_path = ""
+        server_path = ""
+        base_url = ""
+        api_key = ""
+        model = str(entry.get("model") or "")
+
+        if kind is ProfileKind.LLAMA:
+            model_path = _resolve(
+                _env(str(entry.get("model_path_env") or "LOCAL_GGUF_PATH"))
+                or settings.local_gguf_path
+            )
+            server_path = _resolve(
+                _env(str(entry.get("server_path_env") or "LLAMA_SERVER_PATH"))
+                or settings.llama_server_path
+            )
+        elif kind is ProfileKind.OPENAI_COMPAT:
+            base_url = _env(str(entry.get("base_url_env") or "")) or settings.dsh_api_base_url
+            api_key = _env(str(entry.get("api_key_env") or "")) or settings.dsh_api_key
+            model = _env(str(entry.get("model_env") or "")) or model or settings.dsh_model
+        else:
+            api_key = _env(str(entry.get("api_key_env") or "")) or settings.gemini_api_key
+            model = _env(str(entry.get("model_env") or "")) or model or settings.gemini_model
+
+        host = _env(str(entry.get("host_env") or "")) or settings.llama_host
+        port = settings.llama_port
+        port_env = _env(str(entry.get("port_env") or ""))
+        if port_env:
+            try:
+                port = int(port_env)
+            except ValueError:
+                pass
+
+        profiles[profile_id] = ModelProfile(
+            id=profile_id,
+            label=str(entry.get("label") or profile_id),
+            kind=kind,
+            is_local=is_local,
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            model_path=model_path,
+            server_path=server_path,
+            host=host,
+            port=port,
+            args=[str(a) for a in (entry.get("args") or [])],
+            ctx_size=entry.get("ctx_size"),
+            kv_cache=entry.get("kv_cache"),
+            fallbacks=[str(f) for f in (entry.get("fallbacks") or [])],
+        )
+    return profiles
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()
+
+
+@lru_cache(maxsize=1)
+def get_profiles() -> dict[str, ModelProfile]:
+    return load_profiles(get_settings())

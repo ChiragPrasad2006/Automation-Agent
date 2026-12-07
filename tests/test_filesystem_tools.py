@@ -1,0 +1,321 @@
+"""Filesystem tools: reading, searching, the block editor and diff previews."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from backend.security.policy import TIER_MODIFY, TIER_READ, TIER_SENSITIVE
+from backend.security.workspace import SecretFileError
+from backend.tools.context import build_context
+from backend.tools.filesystem import (
+    EditBlock,
+    ToolInputError,
+    create_file,
+    delete_file,
+    edit_file,
+    list_directory,
+    move_file,
+    preview_create_file,
+    preview_edit_file,
+    read_file,
+    search_content,
+    search_files,
+)
+from backend.tools.registry import ToolRegistry
+from backend.tools.phase2 import register_phase2_tools
+
+
+@pytest.fixture
+def project(tmp_path: Path) -> Path:
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "src").mkdir()
+    (root / "src" / "app.py").write_text(
+        "def add(a, b):\n    return a + b\n\n\ndef sub(a, b):\n    return a - b\n",
+        encoding="utf-8",
+    )
+    (root / "src" / "util.py").write_text(
+        "def add(a, b):\n    return a + b\n", encoding="utf-8"
+    )
+    (root / "README.md").write_text("# Project\n", encoding="utf-8")
+    (root / ".env").write_text("SECRET=abc\n", encoding="utf-8")
+    (root / "notes.log").write_text("ignored\n", encoding="utf-8")
+    (root / ".gitignore").write_text("*.log\n", encoding="utf-8")
+    return root
+
+
+@pytest.fixture
+def context(project: Path):
+    return build_context(
+        project_root=str(project),
+        project_id="proj_test",
+        session_id="sess_test",
+        run_id="run_test",
+    )
+
+
+@pytest.fixture
+def registry() -> ToolRegistry:
+    reg = ToolRegistry()
+    register_phase2_tools(reg)
+    return reg
+
+
+# ------------------------------------------------------------------ read_file
+def test_read_file_returns_line_numbered_content(context) -> None:
+    result = read_file("src/app.py", context=context)
+    assert result["path"] == "src/app.py"
+    assert result["total_lines"] == 6
+    assert result["content"].splitlines()[0].endswith("def add(a, b):")
+
+
+def test_read_file_honours_the_line_range(context) -> None:
+    result = read_file("src/app.py", start_line=2, end_line=3, context=context)
+    assert "return a + b" in result["content"]
+    assert "def sub" not in result["content"]
+    assert result["start_line"] == 2
+    assert result["end_line"] == 3
+
+
+def test_read_file_caps_the_window(context) -> None:
+    big = context.root_path / "big.txt"
+    big.write_text("\n".join(f"line {n}" for n in range(1000)), encoding="utf-8")
+    result = read_file("big.txt", context=context)
+    assert result["end_line"] - result["start_line"] + 1 <= 400
+    assert result["truncated"] is True
+
+
+def test_read_file_refuses_a_secret_file(context) -> None:
+    with pytest.raises(SecretFileError):
+        read_file(".env", context=context)
+
+
+def test_read_file_refuses_a_binary_file(context) -> None:
+    binary = context.root_path / "blob.bin"
+    binary.write_bytes(b"\x00\x01\x02binary")
+    with pytest.raises(ToolInputError):
+        read_file("blob.bin", context=context)
+
+
+def test_read_file_rejects_a_path_outside_the_project(context) -> None:
+    with pytest.raises(Exception):
+        read_file("../outside.txt", context=context)
+
+
+# -------------------------------------------------------------- search_files
+def test_search_files_finds_matching_names(context) -> None:
+    result = search_files("*.py", context=context)
+    paths = {match["path"] for match in result["matches"]}
+    assert "src/app.py" in paths
+    assert "src/util.py" in paths
+
+
+def test_search_files_respects_gitignore(context) -> None:
+    result = search_files("*.log", context=context)
+    assert result["matches"] == []
+
+
+# ------------------------------------------------------------ search_content
+def test_search_content_returns_file_line_and_snippet(context) -> None:
+    result = search_content("def add", context=context)
+    assert result["count"] >= 2
+    first = result["matches"][0]
+    assert "file" in first and "line" in first and "snippet" in first
+    assert "def add" in first["snippet"]
+
+
+def test_search_content_is_case_insensitive_by_default(context) -> None:
+    result = search_content("DEF ADD", context=context)
+    assert result["count"] >= 1
+
+
+def test_search_content_respects_the_glob_filter(context) -> None:
+    result = search_content("def add", glob="util.py", context=context)
+    assert result["count"] == 1
+    assert result["matches"][0]["file"] == "src/util.py"
+
+
+def test_search_content_caps_the_number_of_matches(context) -> None:
+    result = search_content("a", max_results=2, context=context)
+    assert len(result["matches"]) <= 2
+
+
+def test_search_content_skips_binary_files(context) -> None:
+    binary = context.root_path / "blob.bin"
+    binary.write_bytes(b"\x00def add\x00")
+    result = search_content("def add", context=context)
+    assert all("blob.bin" not in match["file"] for match in result["matches"])
+
+
+# ----------------------------------------------------------------- edit_file
+def test_edit_file_applies_an_exact_match(context) -> None:
+    result = edit_file(
+        "src/app.py",
+        [EditBlock(search="return a + b", replace="return a + b + 0")],
+        context=context,
+    )
+    assert result["changed"] is True
+    assert "return a + b + 0" in (context.root_path / "src" / "app.py").read_text(
+        encoding="utf-8"
+    )
+
+
+def test_edit_file_matches_after_whitespace_normalization(context) -> None:
+    target = context.root_path / "src" / "app.py"
+    target.write_text(
+        "def add(a, b):   \n    return a + b\n", encoding="utf-8"
+    )
+    result = edit_file(
+        "src/app.py",
+        [EditBlock(search="def add(a, b):\n    return a + b", replace="def add(a, b):\n    return a + b + 1")],
+        context=context,
+    )
+    assert result["changed"] is True
+    assert "return a + b + 1" in target.read_text(encoding="utf-8")
+
+
+def test_edit_file_rejects_an_ambiguous_block(context) -> None:
+    target = context.root_path / "src" / "app.py"
+    target.write_text(
+        "def add(a, b):\n    return a + b\n\n\ndef add2(a, b):\n    return a + b\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ToolInputError) as excinfo:
+        edit_file(
+            "src/app.py",
+            [EditBlock(search="return a + b", replace="return 0")],
+            context=context,
+        )
+    message = str(excinfo.value)
+    assert "matched" in message
+    assert "context" in message
+
+
+def test_edit_file_rejects_a_missing_block(context) -> None:
+    with pytest.raises(ToolInputError) as excinfo:
+        edit_file(
+            "src/app.py",
+            [EditBlock(search="this text does not exist", replace="x")],
+            context=context,
+        )
+    message = str(excinfo.value)
+    assert "not found" in message
+
+
+def test_edit_file_does_not_write_when_a_block_fails(context) -> None:
+    before = (context.root_path / "src" / "app.py").read_text(encoding="utf-8")
+    with pytest.raises(ToolInputError):
+        edit_file(
+            "src/app.py",
+            [
+                EditBlock(search="return a + b", replace="return 0"),
+                EditBlock(search="nope nope nope", replace="x"),
+            ],
+            context=context,
+        )
+    after = (context.root_path / "src" / "app.py").read_text(encoding="utf-8")
+    assert before == after
+
+
+# --------------------------------------------------------------- previews
+def test_preview_edit_file_produces_a_unified_diff(context) -> None:
+    preview = preview_edit_file(
+        "src/app.py",
+        [EditBlock(search="return a + b", replace="return a + b + 0")],
+        context=context,
+    )
+    assert preview["kind"] == "diff"
+    assert preview["path"] == "src/app.py"
+    assert "--- a/src/app.py" in preview["diff"]
+    assert "+++ b/src/app.py" in preview["diff"]
+    assert "-    return a + b" in preview["diff"]
+    assert "+    return a + b + 0" in preview["diff"]
+
+
+def test_preview_does_not_modify_the_file(context) -> None:
+    target = context.root_path / "src" / "app.py"
+    before = target.read_text(encoding="utf-8")
+    preview_edit_file(
+        "src/app.py",
+        [EditBlock(search="return a + b", replace="return 42")],
+        context=context,
+    )
+    assert target.read_text(encoding="utf-8") == before
+
+
+def test_preview_create_file_produces_a_diff(context) -> None:
+    preview = preview_create_file("new_module.py", content="x = 1\n", context=context)
+    assert preview["kind"] == "diff"
+    assert "+x = 1" in preview["diff"]
+    assert not (context.root_path / "new_module.py").exists()
+
+
+def test_preview_create_file_rejects_an_existing_file(context) -> None:
+    with pytest.raises(ToolInputError):
+        preview_create_file("src/app.py", content="x\n", context=context)
+
+
+# -------------------------------------------------------------- create/delete
+def test_create_file_writes_the_content(context) -> None:
+    result = create_file("pkg/new.py", content="VALUE = 42\n", context=context)
+    assert result["created"] is True
+    assert (context.root_path / "pkg" / "new.py").read_text(encoding="utf-8") == "VALUE = 42\n"
+
+
+def test_create_file_refuses_to_overwrite_without_the_flag(context) -> None:
+    with pytest.raises(ToolInputError):
+        create_file("src/app.py", content="x\n", context=context)
+
+
+def test_create_file_overwrites_when_asked(context) -> None:
+    result = create_file("src/app.py", content="x = 1\n", overwrite=True, context=context)
+    assert result["overwritten"] is True
+    assert (context.root_path / "src" / "app.py").read_text(encoding="utf-8") == "x = 1\n"
+
+
+def test_delete_file_removes_the_file(context) -> None:
+    result = delete_file("README.md", context=context)
+    assert result["deleted"] is True
+    assert not (context.root_path / "README.md").exists()
+
+
+def test_move_file_renames_inside_the_project(context) -> None:
+    result = move_file("README.md", "docs/README.md", context=context)
+    assert result["moved"] is True
+    assert (context.root_path / "docs" / "README.md").exists()
+    assert not (context.root_path / "README.md").exists()
+
+
+def test_move_file_cannot_escape_the_project(context) -> None:
+    with pytest.raises(Exception):
+        move_file("README.md", "../escaped.md", context=context)
+
+
+# ------------------------------------------------------------------ listing
+def test_list_directory_returns_entries_with_types(context) -> None:
+    result = list_directory("src", context=context)
+    names = {entry["name"] for entry in result["entries"]}
+    assert {"app.py", "util.py"} <= names
+    entry = next(e for e in result["entries"] if e["name"] == "app.py")
+    assert entry["type"] == "file"
+    assert entry["size"] > 0
+
+
+def test_list_directory_hides_ignored_files(context) -> None:
+    result = list_directory(".", context=context)
+    names = {entry["name"] for entry in result["entries"]}
+    assert "notes.log" not in names
+
+
+# ------------------------------------------------------------------ registry
+def test_phase2_tools_are_registered_with_the_right_tiers(registry: ToolRegistry) -> None:
+    assert registry.require("filesystem.read_file").permission_tier == TIER_READ
+    assert registry.require("filesystem.edit_file").permission_tier == TIER_MODIFY
+    assert registry.require("filesystem.delete_file").permission_tier == TIER_SENSITIVE
+
+
+def test_edit_tool_registers_a_preview_hook(registry: ToolRegistry) -> None:
+    assert registry.require("filesystem.edit_file").preview is not None
+    assert registry.require("filesystem.read_file").preview is None

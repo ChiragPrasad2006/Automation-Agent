@@ -1,0 +1,125 @@
+import { useState } from 'react'
+import { useAgentStore } from '../stores/agentStore'
+
+function formatMb(value: number): string {
+  if (value >= 1024) return `${(value / 1024).toFixed(1)} GB`
+  return `${value} MB`
+}
+
+function CheckpointPill(): JSX.Element | null {
+  const checkpoints = useAgentStore((s) => s.checkpoints)
+  const rollbackBusy = useAgentStore((s) => s.rollbackBusy)
+  const rollbackCheckpoint = useAgentStore((s) => s.rollbackCheckpoint)
+  const [confirming, setConfirming] = useState(false)
+  const latest = checkpoints[0]
+
+  if (!latest) return null
+
+  if (confirming) {
+    return (
+      <div className="checkpoint-pill checkpoint-confirm">
+        <span className="checkpoint-text">Roll back to this checkpoint?</span>
+        <button
+          className="btn btn-small btn-danger"
+          disabled={rollbackBusy}
+          onClick={() => {
+            void rollbackCheckpoint(latest.id)
+            setConfirming(false)
+          }}
+        >
+          {rollbackBusy ? 'Rolling back…' : 'Confirm'}
+        </button>
+        <button className="btn btn-small btn-reject" onClick={() => setConfirming(false)}>
+          Cancel
+        </button>
+      </div>
+    )
+  }
+
+  return (
+    <div className="checkpoint-pill" title={`Checkpoint ${latest.commit_sha.slice(0, 8)}`}>
+      <span className="checkpoint-dot" />
+      <span className="checkpoint-text">checkpoint</span>
+      <button className="checkpoint-rollback" onClick={() => setConfirming(true)}>
+        Rollback
+      </button>
+    </div>
+  )
+}
+
+export function HeaderBar(): JSX.Element {
+  const profiles = useAgentStore((s) => s.profiles)
+  const activeProfileId = useAgentStore((s) => s.activeProfileId)
+  const switchProfile = useAgentStore((s) => s.switchProfile)
+  const switchingProfile = useAgentStore((s) => s.switchingProfile)
+  const vram = useAgentStore((s) => s.vram)
+  const backendOnline = useAgentStore((s) => s.backendOnline)
+  const wsStatus = useAgentStore((s) => s.wsStatus)
+  const runStatus = useAgentStore((s) => s.runStatus)
+  const projects = useAgentStore((s) => s.projects)
+  const activeProjectId = useAgentStore((s) => s.activeProjectId)
+
+  const active = profiles.find((p) => p.id === activeProfileId)
+  const providerBadge = active?.is_local ? 'LOCAL' : 'CLOUD'
+  const usedPercent =
+    vram && vram.total_mb > 0 ? Math.round((vram.used_mb / vram.total_mb) * 100) : 0
+
+  const project = projects.find((p) => p.id === activeProjectId)
+  const languages = project?.languages.slice(0, 2).join(' · ') ?? ''
+  const hasVenv = Boolean(project?.python_env?.interpreter)
+  const projectBadges = [languages, project?.is_git_repo ? 'Git' : '', hasVenv ? '.venv' : '']
+    .filter(Boolean)
+    .join(' · ')
+
+  return (
+    <header className="header-bar">
+      <div className="header-left">
+        <span className={`status-dot ${backendOnline ? 'status-dot-on' : 'status-dot-off'}`} />
+        <span className="status-text">
+          {backendOnline ? 'backend online' : 'backend offline'}
+          {wsStatus !== 'open' ? ` · ws ${wsStatus}` : ''}
+        </span>
+        {runStatus !== 'IDLE' && <span className="run-pill">{runStatus}</span>}
+        {project && (
+          <span className="project-badge" title={project.root}>
+            <span className="project-name">{project.name}</span>
+            {projectBadges && <span className="project-meta">{projectBadges}</span>}
+            {project.git_branch && <span className="project-branch">{project.git_branch}</span>}
+          </span>
+        )}
+        <CheckpointPill />
+      </div>
+
+      <div className="header-right">
+        <label className="model-select">
+          <span className={`provider-badge ${active?.is_local ? 'badge-local' : 'badge-cloud'}`}>
+            {providerBadge}
+          </span>
+          <select
+            value={activeProfileId}
+            disabled={switchingProfile}
+            onChange={(event) => void switchProfile(event.target.value)}
+          >
+            {profiles.map((profile) => (
+              <option key={profile.id} value={profile.id}>
+                {profile.label}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <div className="vram-pill" title={vram?.error ?? 'GPU memory usage'}>
+          <span className="vram-label">VRAM</span>
+          <span className="vram-bar">
+            <span className="vram-fill" style={{ width: `${Math.min(usedPercent, 100)}%` }} />
+          </span>
+          <span className="vram-text">
+            {vram?.available
+              ? `${formatMb(vram.used_mb)} / ${formatMb(vram.total_mb)}`
+              : 'n/a'}
+          </span>
+        </div>
+      </div>
+    </header>
+  )
+}

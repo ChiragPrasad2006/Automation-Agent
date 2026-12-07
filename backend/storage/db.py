@@ -1,0 +1,127 @@
+"""Async SQLite connection management and schema migrations."""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+import aiosqlite
+
+SCHEMA_VERSION = 2
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS sessions (
+    id          TEXT PRIMARY KEY,
+    title       TEXT NOT NULL DEFAULT '',
+    profile_id  TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id            TEXT PRIMARY KEY,
+    session_id    TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    run_id        TEXT NOT NULL DEFAULT '',
+    seq           INTEGER NOT NULL,
+    role          TEXT NOT NULL,
+    content       TEXT NOT NULL DEFAULT '',
+    name          TEXT NOT NULL DEFAULT '',
+    tool_call_id  TEXT NOT NULL DEFAULT '',
+    tool_calls    TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, seq);
+
+CREATE TABLE IF NOT EXISTS runs (
+    id          TEXT PRIMARY KEY,
+    session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    profile_id  TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id, created_at);
+
+CREATE TABLE IF NOT EXISTS agent_states (
+    run_id      TEXT PRIMARY KEY,
+    session_id  TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    state_json  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tool_logs (
+    id           TEXT PRIMARY KEY,
+    run_id       TEXT NOT NULL DEFAULT '',
+    session_id   TEXT NOT NULL DEFAULT '',
+    tool_name    TEXT NOT NULL,
+    arguments    TEXT NOT NULL DEFAULT '{}',
+    result       TEXT NOT NULL DEFAULT 'null',
+    status       TEXT NOT NULL DEFAULT 'ok',
+    created_at   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tool_logs_run ON tool_logs(run_id);
+
+CREATE TABLE IF NOT EXISTS projects (
+    id                TEXT PRIMARY KEY,
+    name              TEXT NOT NULL DEFAULT '',
+    root              TEXT NOT NULL,
+    summary_json      TEXT NOT NULL DEFAULT '{}',
+    settings_json     TEXT NOT NULL DEFAULT '{}',
+    permissions_json  TEXT NOT NULL DEFAULT '{}',
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_root ON projects(root);
+
+CREATE TABLE IF NOT EXISTS checkpoints (
+    id          TEXT PRIMARY KEY,
+    project_id  TEXT NOT NULL DEFAULT '',
+    run_id      TEXT NOT NULL DEFAULT '',
+    label       TEXT NOT NULL DEFAULT '',
+    commit_sha  TEXT NOT NULL DEFAULT '',
+    files_json  TEXT NOT NULL DEFAULT '[]',
+    created_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_checkpoints_project ON checkpoints(project_id, created_at);
+"""
+
+
+async def init_db(db_path: Path | str) -> None:
+    """Create the database file, apply the schema and record the schema version."""
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    async with aiosqlite.connect(path) as conn:
+        await conn.execute("PRAGMA foreign_keys = ON")
+        await conn.executescript(SCHEMA)
+        await _migrate_sessions(conn)
+        await conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        await conn.commit()
+
+
+async def _migrate_sessions(conn: aiosqlite.Connection) -> None:
+    """Idempotently add the Phase 2 ``project_id`` column to ``sessions``."""
+    cursor = await conn.execute("PRAGMA table_info(sessions)")
+    columns = {row[1] for row in await cursor.fetchall()}
+    if "project_id" not in columns:
+        await conn.execute(
+            "ALTER TABLE sessions ADD COLUMN project_id TEXT NOT NULL DEFAULT ''"
+        )
+
+
+
+def current_schema_version(db_path: Path | str) -> int:
+    """Read the schema version from an existing database (0 when absent)."""
+    path = Path(db_path)
+    if not path.exists():
+        return 0
+    conn = sqlite3.connect(path)
+    try:
+        return int(conn.execute("PRAGMA user_version").fetchone()[0])
+    finally:
+        conn.close()

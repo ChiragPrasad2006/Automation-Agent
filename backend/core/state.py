@@ -1,0 +1,108 @@
+"""Serializable agent state contract (Phase 1).
+
+This module is the state contract a future LangGraph graph will wrap: every
+field is JSON-serializable and the whole object round-trips through SQLite.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:12]}"
+
+
+class RunStatus(str, Enum):
+    IDLE = "IDLE"
+    RUNNING = "RUNNING"
+    WAITING_APPROVAL = "WAITING_APPROVAL"
+    COMPLETED = "COMPLETED"
+    CANCELLED = "CANCELLED"
+    FAILED = "FAILED"
+
+
+class ToolCall(BaseModel):
+    """A normalized tool call requested by the model."""
+
+    id: str = ""
+    name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
+class ChatMessage(BaseModel):
+    """Normalized chat message (OpenAI-style roles)."""
+
+    role: str
+    content: str = ""
+    name: str | None = None
+    tool_call_id: str | None = None
+    tool_calls: list[ToolCall] = Field(default_factory=list)
+
+
+class StepRecord(BaseModel):
+    """One orchestration step (model turn or tool execution)."""
+
+    index: int
+    kind: str  # "model" | "tool"
+    tool_name: str | None = None
+    arguments: dict[str, Any] | None = None
+    result: Any | None = None
+    status: str = "ok"
+    started_at: str = Field(default_factory=utc_now)
+    finished_at: str | None = None
+
+
+class PendingApproval(BaseModel):
+    """Tool call awaiting user approval.
+
+    ``preview`` carries the pre-approval payload (e.g. the unified diff of a
+    pending edit or the exact command of a pending execution).  It is plain
+    JSON so the whole state round-trips through SQLite and the UI can
+    restore a pending approval after a reload.
+    """
+
+    tool_call: ToolCall
+    tier: int
+    requested_at: str = Field(default_factory=utc_now)
+    preview: dict[str, Any] | None = None
+
+
+class AgentState(BaseModel):
+    """Serializable, SQLite-persisted state machine."""
+
+    run_id: str = Field(default_factory=lambda: new_id("run"))
+    session_id: str = ""
+    profile_id: str = ""
+    status: RunStatus = RunStatus.IDLE
+    step: int = 0
+    max_steps: int = 10
+    messages: list[ChatMessage] = Field(default_factory=list)
+    steps: list[StepRecord] = Field(default_factory=list)
+    pending_approval: PendingApproval | None = None
+    pending_tool_calls: list[ToolCall] = Field(default_factory=list)
+    tool_call_counts: dict[str, int] = Field(default_factory=dict)
+    error: str | None = None
+    created_at: str = Field(default_factory=utc_now)
+    updated_at: str = Field(default_factory=utc_now)
+
+    def touch(self) -> None:
+        self.updated_at = utc_now()
+
+    def record_tool_call(self, name: str, arguments: dict[str, Any]) -> int:
+        """Count a (tool, args) pair for the loop detector."""
+        serialized = json.dumps(arguments or {}, sort_keys=True, ensure_ascii=False, default=str)
+        key = f"{name}:{serialized}"
+        count = self.tool_call_counts.get(key, 0) + 1
+        self.tool_call_counts[key] = count
+        return count

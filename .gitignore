@@ -159,6 +159,30 @@ ENV/
 env.bak/
 venv.bak/
 
+# Phase 1 runtime artifacts
+data/
+logs/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Phase 2 runtime artifacts
+# Command output artifacts (data/artifacts/cmd_<id>.log) and agent scratch.
+data/artifacts/
+data/artifacts/**
+*.log
+!.env.example
+!scripts/*.log
+agent_artifacts/
+.artifacts/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/tsconfig.tsbuildinfo
+
 # Conda environments
 conda-meta/
 

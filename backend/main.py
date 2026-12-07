@@ -1,0 +1,171 @@
+"""FastAPI entrypoint for the local-first AI agent platform.
+
+Bound strictly to 127.0.0.1 — never 0.0.0.0.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+from dataclasses import asdict
+from typing import Any, AsyncIterator
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from backend.api.routes import health, models, projects, runs, sessions
+from backend.api.ws import router as ws_router
+from backend.config import Settings, get_profiles, get_settings, load_profiles
+from backend.core.events import EventBus
+from backend.core.orchestrator import Orchestrator
+from backend.providers.gateway import ModelGateway, ProviderRouter, VramTelemetry
+from backend.providers.llama_manager import LlamaServerManager
+from backend.providers.privacy import SecretRedactor
+from backend.security.policy import PermissionManager
+from backend.storage.db import init_db
+from backend.storage.repository import Repository
+from backend.tools.builtin_phase1 import register_builtin_tools
+from backend.tools.phase2 import register_phase2_tools
+from backend.tools.registry import ToolRegistry
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    """Build the FastAPI application with all Phase 1 wiring."""
+    resolved = settings or get_settings()
+    profiles = load_profiles(resolved) if settings is not None else get_profiles()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        db_path = resolved.resolved_db_path()
+        await init_db(db_path)
+        logger.info("SQLite ready at %s", db_path)
+
+        repository = Repository(str(db_path))
+        event_bus = EventBus()
+        llama_manager = LlamaServerManager(log_dir=db_path.parent / "logs")
+        vram = VramTelemetry()
+        redactor = SecretRedactor()
+        router = ProviderRouter(profiles, llama_manager, redactor)
+        gateway = ModelGateway(
+            profiles,
+            router,
+            breaker_threshold=resolved.circuit_breaker_threshold,
+            breaker_cooldown=resolved.circuit_breaker_cooldown,
+        )
+
+        registry = ToolRegistry()
+        register_builtin_tools(
+            registry,
+            profiles=profiles,
+            vram_provider=vram,
+            llama_status=lambda: asdict(llama_manager.status),
+        )
+        register_phase2_tools(registry)
+
+        orchestrator = Orchestrator(
+            gateway=gateway,
+            registry=registry,
+            repository=repository,
+            event_bus=event_bus,
+            max_steps=resolved.max_steps,
+            default_profile_id=resolved.default_profile,
+            permission_manager=PermissionManager(),
+        )
+
+        app.state.settings = resolved
+        app.state.profiles = profiles
+        app.state.repository = repository
+        app.state.event_bus = event_bus
+        app.state.llama_manager = llama_manager
+        app.state.vram = vram
+        app.state.router = router
+        app.state.gateway = gateway
+        app.state.registry = registry
+        app.state.orchestrator = orchestrator
+
+        telemetry_task = asyncio.create_task(_vram_loop(app, event_bus))
+        app.state.telemetry_task = telemetry_task
+        logger.info("Phase 1 backend ready on http://%s:%s", resolved.host, resolved.port)
+
+        try:
+            yield
+        finally:
+            telemetry_task.cancel()
+            try:
+                await telemetry_task
+            except asyncio.CancelledError:
+                pass
+            await llama_manager.stop()
+            await gateway.close()
+            logger.info("Backend shutdown complete; llama-server stopped")
+
+    app = FastAPI(
+        title="Local Agent Platform — Phase 1",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+
+    # Local-only dev client (Vite dev server) — no external origins.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://127.0.0.1:5173",
+            "http://localhost:5173",
+            "http://127.0.0.1:4173",
+            "http://localhost:4173",
+        ],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    app.include_router(health.router)
+    app.include_router(models.router)
+    app.include_router(sessions.router)
+    app.include_router(runs.router)
+    app.include_router(projects.router)
+    app.include_router(ws_router)
+    return app
+
+
+async def _vram_loop(app: FastAPI, event_bus: EventBus, interval: float = 5.0) -> None:
+    """Push VRAM telemetry to every connected session."""
+    from backend.core.events import EventType, make_event
+
+    while True:
+        try:
+            snapshot: dict[str, Any] = app.state.vram.snapshot()
+            event = make_event(EventType.VRAM_UPDATE, "", vram=snapshot)
+            for session_id in event_bus.session_ids():
+                await event_bus.publish(session_id, event)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("VRAM telemetry tick failed: %s", exc)
+        await asyncio.sleep(interval)
+
+
+app = create_app()
+
+
+def main() -> None:
+    import uvicorn
+
+    settings = get_settings()
+    uvicorn.run(
+        "backend.main:app",
+        host=settings.host,
+        port=settings.port,
+        log_level="info",
+    )
+
+
+if __name__ == "__main__":
+    main()

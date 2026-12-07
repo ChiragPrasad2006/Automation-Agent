@@ -1,0 +1,119 @@
+# Phase 1 model profiles.
+#
+# Local profiles are launched by LlamaServerManager (llama.cpp `llama-server.exe`).
+# The GGUF path and the server binary path come from .env (see .env.example):
+#   LOCAL_GGUF_PATH, LLAMA_SERVER_PATH
+#
+# Cloud profiles are configured from .env too:
+#   DSH_API_BASE_URL / DSH_API_KEY / DSH_MODEL
+#   GEMINI_API_KEY / GEMINI_MODEL
+#
+# `fallbacks` is a list of profile ids tried in order when the primary profile
+# fails. Left empty by default so local sessions never silently egress to a
+# cloud provider; set it explicitly if you want that behaviour.
+
+default_profile: qwen35_9b_q8_64k
+
+profiles:
+  - id: qwen35_9b_q8_64k
+    label: Qwen3.5 9B · Q8/Q8 · 64K
+    kind: llama
+    is_local: true
+    model_path_env: LOCAL_GGUF_PATH
+    server_path_env: LLAMA_SERVER_PATH
+    host_env: LLAMA_HOST
+    port_env: LLAMA_PORT
+    args:
+      - "-ngl"
+      - "99"
+      - "-c"
+      - "65536"
+      - "-fa"
+      - "on"
+      - "-ctk"
+      - "q8_0"
+      - "-ctv"
+      - "q8_0"
+      - "--jinja"
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "8081"
+    ctx_size: 65536
+    kv_cache: q8_0/q8_0
+    fallbacks: []
+
+  - id: qwen35_9b_hybrid_86k
+    label: Qwen3.5 9B · Q8/Q4 · 86K
+    kind: llama
+    is_local: true
+    model_path_env: LOCAL_GGUF_PATH
+    server_path_env: LLAMA_SERVER_PATH
+    host_env: LLAMA_HOST
+    port_env: LLAMA_PORT
+    args:
+      - "-ngl"
+      - "99"
+      - "-c"
+      - "88064"
+      - "-fa"
+      - "on"
+      - "-ctk"
+      - "q8_0"
+      - "-ctv"
+      - "q4_0"
+      - "--jinja"
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "8081"
+    ctx_size: 88064
+    kv_cache: q8_0/q4_0
+    fallbacks: []
+
+  - id: qwen35_9b_hybrid_96k
+    label: Qwen3.5 9B · Q8/Q4 · 96K
+    kind: llama
+    is_local: true
+    model_path_env: LOCAL_GGUF_PATH
+    server_path_env: LLAMA_SERVER_PATH
+    host_env: LLAMA_HOST
+    port_env: LLAMA_PORT
+    args:
+      - "-ngl"
+      - "99"
+      - "-c"
+      - "98304"
+      - "-fa"
+      - "on"
+      - "-ctk"
+      - "q8_0"
+      - "-ctv"
+      - "q4_0"
+      - "--jinja"
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "8081"
+    ctx_size: 98304
+    kv_cache: q8_0/q4_0
+    fallbacks: []
+
+  - id: deepseek_v41_flash_dsh
+    label: DeepSeek V4.1 Flash (DSH, cloud)
+    kind: openai_compat
+    is_local: false
+    base_url_env: DSH_API_BASE_URL
+    api_key_env: DSH_API_KEY
+    model_env: DSH_MODEL
+    model: deepseek-v4.1-flash
+    fallbacks: []
+
+  - id: gemini_cloud
+    label: Gemini (cloud)
+    kind: gemini
+    is_local: false
+    api_key_env: GEMINI_API_KEY
+    model_env: GEMINI_MODEL
+    model: gemini-2.5-flash
+    fallbacks: []

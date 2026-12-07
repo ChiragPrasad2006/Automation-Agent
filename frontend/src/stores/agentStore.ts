@@ -1,0 +1,749 @@
+/** Zustand store: sessions, run state, timeline and live telemetry. */
+
+import { create, type StoreApi } from 'zustand'
+import { apiClient } from '../services/apiClient'
+import { WsClient, type WsStatus } from '../services/wsClient'
+import type {
+  AgentEvent,
+  ApprovalPreview,
+  ChatMessage,
+  Checkpoint,
+  ModelProfile,
+  PersistedAgentState,
+  Project,
+  SessionSummary,
+  TimelineEntry,
+  ToolCallPayload,
+  ToolCard,
+  VramSnapshot,
+} from '../types'
+
+interface PendingApproval {
+  runId: string
+  toolName: string
+  arguments: Record<string, unknown>
+  tier: number
+  preview?: ApprovalPreview | null
+}
+
+export type AppView = 'chat' | 'models'
+
+interface AgentState {
+  view: AppView
+  setView: (view: AppView) => void
+  sessions: SessionSummary[]
+  activeSessionId: string
+  messages: ChatMessage[]
+  timeline: TimelineEntry[]
+  profiles: ModelProfile[]
+  activeProfileId: string
+  defaultProfileId: string
+  vram: VramSnapshot | null
+  backendOnline: boolean
+  wsStatus: WsStatus
+  runId: string
+  runStatus: string
+  pendingApproval: PendingApproval | null
+  approvalBusy: boolean
+  switchingProfile: boolean
+  streamingText: string
+  error: string | null
+
+  // Phase 2 — workspaces
+  projects: Project[]
+  activeProjectId: string
+  checkpoints: Checkpoint[]
+  addingProject: boolean
+  rollbackBusy: boolean
+
+  bootstrap: () => Promise<void>
+  selectSession: (sessionId: string) => Promise<void>
+  newSession: () => Promise<void>
+  deleteSession: (sessionId: string) => Promise<void>
+  sendMessage: (text: string) => Promise<void>
+  approve: () => Promise<void>
+  reject: () => Promise<void>
+  cancelRun: () => Promise<void>
+  switchProfile: (profileId: string) => Promise<void>
+  refreshVram: () => Promise<void>
+
+  addProject: (root: string, name?: string) => Promise<void>
+  selectProject: (projectId: string) => Promise<void>
+  removeProject: (projectId: string) => Promise<void>
+  rescanProject: (projectId: string) => Promise<void>
+  refreshCheckpoints: (projectId?: string) => Promise<void>
+  rollbackCheckpoint: (checkpointId: string) => Promise<void>
+}
+
+let wsClient: WsClient | null = null
+let vramTimer: number | null = null
+// Guards against React StrictMode's double effect invocation, which would
+// otherwise open two WebSocket subscriptions for the same session.
+let bootstrapPromise: Promise<void> | null = null
+let timelineSeq = 0
+
+function nextSeq(): number {
+  timelineSeq += 1
+  return timelineSeq
+}
+
+type SetState = StoreApi<AgentState>['setState']
+type GetState = () => AgentState
+
+/** Appends a timeline entry unless an entry with the same id already exists. */
+function appendEntry(
+  timeline: TimelineEntry[],
+  entry: TimelineEntry,
+): TimelineEntry[] {
+  if (timeline.some((existing) => existing.id === entry.id)) {
+    return timeline
+  }
+  return [...timeline, entry]
+}
+
+function flushStreamingToTimeline(
+  timeline: TimelineEntry[],
+  streamingText: string,
+  runId: string,
+): TimelineEntry[] {
+  if (!streamingText) return timeline
+  return appendEntry(timeline, {
+    id: `assistant-${runId}-${nextSeq()}`,
+    role: 'assistant',
+    content: streamingText,
+    toolCards: [],
+  })
+}
+
+function parseJsonSafe(raw: string): unknown {
+  if (!raw) return null
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return raw
+  }
+}
+
+function inferToolStatus(parsedResult: unknown): ToolCard['status'] {
+  if (parsedResult && typeof parsedResult === 'object') {
+    const obj = parsedResult as Record<string, unknown>
+    if (obj.rejected === true) return 'rejected'
+    if (typeof obj.error === 'string' && obj.error.length > 0) return 'error'
+  }
+  return 'ok'
+}
+
+function buildTimelineFromHistory(
+  messages: ChatMessage[],
+  sessionState: PersistedAgentState | null,
+): TimelineEntry[] {
+  const proposedByCallId = new Map<string, ToolCallPayload>()
+  const timeline: TimelineEntry[] = []
+
+  for (const message of messages) {
+    if (message.role === 'assistant' && message.tool_calls.length > 0) {
+      for (const call of message.tool_calls) {
+        if (call.id) proposedByCallId.set(call.id, call)
+      }
+      if (!message.content) {
+        continue
+      }
+    }
+
+    if (message.role === 'tool') {
+      const parsedResult = parseJsonSafe(message.content)
+      const matchedCall = message.tool_call_id
+        ? proposedByCallId.get(message.tool_call_id)
+        : undefined
+      timeline.push({
+        id: message.id,
+        role: 'tool',
+        content: '',
+        toolCards: [
+          {
+            id: message.tool_call_id || message.id,
+            name: message.name || matchedCall?.name || 'tool',
+            arguments: matchedCall?.arguments ?? {},
+            result: parsedResult,
+            status: inferToolStatus(parsedResult),
+            tier: 0,
+          },
+        ],
+      })
+      continue
+    }
+
+    timeline.push({
+      id: message.id,
+      role: message.role === 'system' ? 'system' : message.role,
+      content: message.content,
+      toolCards: [],
+    })
+  }
+
+  if (
+    sessionState &&
+    sessionState.status === 'WAITING_APPROVAL' &&
+    sessionState.pending_approval
+  ) {
+    const tc = sessionState.pending_approval.tool_call
+    const cardId = tc.id || `${sessionState.run_id}:${tc.name}:pending`
+    if (!timeline.some((entry) => entry.toolCards.some((c) => c.id === cardId))) {
+      timeline.push({
+        id: cardId,
+        role: 'tool',
+        content: '',
+        toolCards: [
+          {
+            id: cardId,
+            name: tc.name,
+            arguments: tc.arguments ?? {},
+            result: undefined,
+            status: 'proposed',
+            tier: sessionState.pending_approval.tier,
+          },
+        ],
+      })
+    }
+  }
+
+  return timeline
+}
+
+function toolCardFromEvent(event: AgentEvent): ToolCard | null {
+  const payload = event.payload ?? {}
+  const name = (payload.tool_name as string) ?? ''
+  if (!name) return null
+  const callId = (payload.tool_call_id as string) ?? ''
+  return {
+    id: callId || `${event.run_id}:${name}:${nextSeq()}`,
+    name,
+    arguments: (payload.arguments as Record<string, unknown>) ?? {},
+    result: payload.result,
+    status: event.type === 'tool.proposed' ? 'proposed' : 'ok',
+    tier: (payload.tier as number) ?? 0,
+    description: payload.description as string | undefined,
+  }
+}
+
+export const useAgentStore = create<AgentState>((set, get) => ({
+  view: 'chat',
+  setView: (view) => set({ view }),
+  sessions: [],
+  activeSessionId: '',
+  messages: [],
+  timeline: [],
+  profiles: [],
+  activeProfileId: '',
+  defaultProfileId: '',
+  vram: null,
+  backendOnline: false,
+  wsStatus: 'idle',
+  runId: '',
+  runStatus: 'IDLE',
+  pendingApproval: null,
+  approvalBusy: false,
+  switchingProfile: false,
+  streamingText: '',
+  error: null,
+
+  projects: [],
+  activeProjectId: '',
+  checkpoints: [],
+  addingProject: false,
+  rollbackBusy: false,
+
+  bootstrap: async () => {
+    if (bootstrapPromise) return bootstrapPromise
+    bootstrapPromise = (async () => {
+    try {
+      const [health, models, projects] = await Promise.all([
+        apiClient.health(),
+        apiClient.listModels(),
+        apiClient.listProjects(),
+      ])
+      const runningProfile = models.profiles.find((p) => p.active)?.id
+      const activeProjectId = projects.projects[0]?.id ?? ''
+      // Prefer sessions that belong to the active workspace.
+      const sessions = await apiClient.listSessions(activeProjectId)
+      set({
+        backendOnline: true,
+        profiles: models.profiles,
+        defaultProfileId: models.default_profile,
+        activeProfileId: runningProfile ?? models.default_profile,
+        sessions: sessions.sessions,
+        projects: projects.projects,
+        activeProjectId,
+        error: null,
+      })
+      void health
+      await get().refreshVram()
+      if (vramTimer === null) {
+        vramTimer = window.setInterval(() => void get().refreshVram(), 5000)
+      }
+      const first = sessions.sessions[0]
+      if (first) {
+        await get().selectSession(first.id)
+      } else {
+        await get().newSession()
+      }
+    } catch (err) {
+      set({ backendOnline: false, error: err instanceof Error ? err.message : String(err) })
+    }
+    })().finally(() => {
+      bootstrapPromise = null
+    })
+    return bootstrapPromise
+  },
+
+  selectSession: async (sessionId: string) => {
+    wsClient?.close()
+    wsClient = null
+    set({
+      activeSessionId: sessionId,
+      messages: [],
+      timeline: [],
+      runId: '',
+      runStatus: 'IDLE',
+      pendingApproval: null,
+      approvalBusy: false,
+      streamingText: '',
+    })
+    try {
+      const [{ messages }, sessionState] = await Promise.all([
+        apiClient.listMessages(sessionId),
+        apiClient.getSessionState(sessionId),
+      ])
+      const timeline = buildTimelineFromHistory(messages, sessionState)
+      const pending =
+        sessionState?.status === 'WAITING_APPROVAL' && sessionState.pending_approval
+          ? {
+              runId: sessionState.run_id,
+              toolName: sessionState.pending_approval.tool_call.name,
+              arguments: sessionState.pending_approval.tool_call.arguments ?? {},
+              tier: sessionState.pending_approval.tier,
+              preview: sessionState.pending_approval.preview ?? null,
+            }
+          : null
+      // Keep the active workspace in sync with the session's own project.
+      const session = get().sessions.find((s) => s.id === sessionId)
+      set({
+        messages,
+        timeline,
+        runId: sessionState?.run_id ?? '',
+        runStatus: sessionState?.status ?? 'IDLE',
+        pendingApproval: pending,
+        activeProjectId: session?.project_id ?? get().activeProjectId,
+      })
+      if (session?.project_id) {
+        await get().refreshCheckpoints(session.project_id)
+      }
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    }
+    connectWs(sessionId, set, get)
+  },
+
+  newSession: async () => {
+    try {
+      const session = await apiClient.createSession('New chat', get().activeProjectId)
+      set((state) => ({ sessions: [session, ...state.sessions] }))
+      await get().selectSession(session.id)
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    }
+  },
+
+  deleteSession: async (sessionId: string) => {
+    try {
+      await apiClient.deleteSession(sessionId)
+      set((state) => ({ sessions: state.sessions.filter((s) => s.id !== sessionId) }))
+      if (get().activeSessionId === sessionId) {
+        const next = get().sessions[0]
+        if (next) await get().selectSession(next.id)
+        else await get().newSession()
+      }
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    }
+  },
+
+  sendMessage: async (text: string) => {
+    const trimmed = text.trim()
+    if (!trimmed) return
+    const { activeSessionId, activeProfileId, runStatus } = get()
+    if (!activeSessionId) return
+    if (runStatus === 'RUNNING' || runStatus === 'WAITING_APPROVAL') return
+
+    set((state) => ({
+      timeline: [
+        ...state.timeline,
+        { id: `local-${Date.now()}-${nextSeq()}`, role: 'user', content: trimmed, toolCards: [] },
+      ],
+      streamingText: '',
+      error: null,
+    }))
+
+    try {
+      const run = await apiClient.startRun(activeSessionId, trimmed, activeProfileId)
+      set({ runId: run.run_id, runStatus: run.status })
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    }
+  },
+
+  approve: async () => {
+    const { runId, approvalBusy, pendingApproval } = get()
+    if (!runId || approvalBusy) return
+    set({ approvalBusy: true, error: null })
+    // The HTTP response only returns once the run has advanced, so the next
+    // approval may already have arrived over the WebSocket.  Remember the
+    // card we approved and only clear it if it is still the same one.
+    const approvedCard = pendingApproval
+    try {
+      await apiClient.approveRun(runId)
+      if (get().pendingApproval === approvedCard) {
+        set({ pendingApproval: null })
+      }
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ approvalBusy: false })
+    }
+  },
+
+  reject: async () => {
+    const { runId, approvalBusy, pendingApproval } = get()
+    if (!runId || approvalBusy) return
+    set({ approvalBusy: true, error: null })
+    const rejectedCard = pendingApproval
+    try {
+      await apiClient.rejectRun(runId, 'Rejected from the UI')
+      if (get().pendingApproval === rejectedCard) {
+        set({ pendingApproval: null })
+      }
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ approvalBusy: false })
+    }
+  },
+
+  cancelRun: async () => {
+    const { runId } = get()
+    if (!runId) return
+    try {
+      await apiClient.cancelRun(runId)
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    }
+  },
+
+  switchProfile: async (profileId: string) => {
+    if (get().switchingProfile) return
+    set({ switchingProfile: true, error: null })
+    try {
+      await apiClient.switchModel(profileId)
+      const models = await apiClient.listModels()
+      set({ profiles: models.profiles, activeProfileId: profileId, error: null })
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ switchingProfile: false })
+    }
+  },
+
+  refreshVram: async () => {
+    try {
+      const vram = await apiClient.vram()
+      set({ vram, backendOnline: true })
+    } catch {
+      set({ backendOnline: false })
+    }
+  },
+
+  // ------------------------------------------------------------- workspaces
+  addProject: async (root: string, name = '') => {
+    const trimmed = root.trim()
+    if (!trimmed) return
+    set({ addingProject: true, error: null })
+    try {
+      const project = await apiClient.createProject(trimmed, name)
+      set((state) => ({
+        projects: [...state.projects.filter((p) => p.id !== project.id), project],
+        activeProjectId: project.id,
+      }))
+      await get().refreshCheckpoints(project.id)
+      const sessions = await apiClient.listSessions(project.id)
+      set({ sessions: sessions.sessions })
+      // A workspace always needs a session bound to it, otherwise the agent
+      // has no project context and the tools refuse to run.
+      const first = sessions.sessions[0]
+      if (first) {
+        await get().selectSession(first.id)
+      } else {
+        await get().newSession()
+      }
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ addingProject: false })
+    }
+  },
+
+  selectProject: async (projectId: string) => {
+    if (get().activeProjectId === projectId) return
+    set({ activeProjectId: projectId, error: null })
+    try {
+      const sessions = await apiClient.listSessions(projectId)
+      set({ sessions: sessions.sessions })
+      await get().refreshCheckpoints(projectId)
+      const first = sessions.sessions[0]
+      if (first) {
+        await get().selectSession(first.id)
+      } else {
+        await get().newSession()
+      }
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    }
+  },
+
+  removeProject: async (projectId: string) => {
+    try {
+      await apiClient.deleteProject(projectId)
+      const projects = await apiClient.listProjects()
+      const nextActive = projects.projects[0]?.id ?? ''
+      set({
+        projects: projects.projects,
+        activeProjectId: nextActive,
+        checkpoints: [],
+      })
+      const sessions = await apiClient.listSessions(nextActive)
+      set({ sessions: sessions.sessions })
+      const first = sessions.sessions[0]
+      if (first) {
+        await get().selectSession(first.id)
+      } else {
+        await get().newSession()
+      }
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    }
+  },
+
+  rescanProject: async (projectId: string) => {
+    try {
+      const project = await apiClient.rescanProject(projectId)
+      set((state) => ({
+        projects: state.projects.map((p) => (p.id === project.id ? project : p)),
+      }))
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    }
+  },
+
+  refreshCheckpoints: async (projectId?: string) => {
+    const id = projectId ?? get().activeProjectId
+    if (!id) {
+      set({ checkpoints: [] })
+      return
+    }
+    try {
+      const payload = await apiClient.listCheckpoints(id)
+      set({ checkpoints: payload.checkpoints })
+    } catch {
+      set({ checkpoints: [] })
+    }
+  },
+
+  rollbackCheckpoint: async (checkpointId: string) => {
+    const projectId = get().activeProjectId
+    if (!projectId) return
+    set({ rollbackBusy: true, error: null })
+    try {
+      await apiClient.rollbackCheckpoint(projectId, checkpointId)
+      await get().refreshCheckpoints(projectId)
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ rollbackBusy: false })
+    }
+  },
+}))
+
+function connectWs(sessionId: string, set: SetState, get: GetState): void {
+  const client = new WsClient(
+    sessionId,
+    (event) => handleEvent(event, set, get),
+    (status) => set({ wsStatus: status }),
+  )
+  wsClient = client
+  client.connect()
+}
+
+function handleEvent(event: AgentEvent, set: SetState, get: GetState): void {
+  switch (event.type) {
+    case 'run.started': {
+      set({ runId: event.run_id, runStatus: 'RUNNING', streamingText: '' })
+      break
+    }
+    case 'step.started': {
+      set({ runStatus: 'RUNNING' })
+      break
+    }
+    case 'token.delta': {
+      const text = (event.payload.text as string) ?? ''
+      set((state) => ({ streamingText: state.streamingText + text }))
+      break
+    }
+    case 'tool.proposed': {
+      const card = toolCardFromEvent(event)
+      if (!card) break
+      set((state) => {
+        const flushed = flushStreamingToTimeline(state.timeline, state.streamingText, event.run_id)
+        return {
+          streamingText: '',
+          timeline: appendEntry(flushed, {
+            id: card.id,
+            role: 'tool',
+            content: '',
+            toolCards: [card],
+          }),
+        }
+      })
+      break
+    }
+    case 'tool.executed': {
+      const payload = event.payload ?? {}
+      const callId = (payload.tool_call_id as string) ?? ''
+      const name = (payload.tool_name as string) ?? ''
+      const status = (payload.status as ToolCard['status']) ?? 'ok'
+      const result = payload.result
+      set((state) => {
+        let updated = false
+        // Update by exact tool_call_id first, or fall back to the latest proposed card matching name.
+        const nextTimeline = [...state.timeline]
+        for (let i = nextTimeline.length - 1; i >= 0; i -= 1) {
+          const entry = nextTimeline[i]!
+          if (entry.toolCards.length === 0) continue
+          const cardIndex = entry.toolCards.findIndex((c) =>
+            callId ? c.id === callId : c.name === name && c.status === 'proposed',
+          )
+          if (cardIndex >= 0) {
+            const toolCards = [...entry.toolCards]
+            const existing = toolCards[cardIndex]!
+            toolCards[cardIndex] = { ...existing, result, status }
+            nextTimeline[i] = { ...entry, toolCards }
+            updated = true
+            break
+          }
+        }
+        if (updated) return { timeline: nextTimeline }
+        // Fallback if tool.executed arrived without an earlier tool.proposed (e.g. reconnect).
+        const card = toolCardFromEvent(event)
+        if (!card) return state
+        return {
+          timeline: appendEntry(state.timeline, {
+            id: card.id,
+            role: 'tool',
+            content: '',
+            toolCards: [{ ...card, status }],
+          }),
+        }
+      })
+      break
+    }
+    case 'approval.required': {
+      const payload = event.payload ?? {}
+      const toolCall = (payload.tool_call ?? {}) as {
+        name?: string
+        arguments?: Record<string, unknown>
+      }
+      set((state) => ({
+        timeline: flushStreamingToTimeline(state.timeline, state.streamingText, event.run_id),
+        streamingText: '',
+        pendingApproval: {
+          runId: event.run_id,
+          toolName: toolCall.name ?? 'unknown',
+          arguments: toolCall.arguments ?? {},
+          tier: (payload.tier as number) ?? 2,
+          preview: (payload.preview as ApprovalPreview | undefined) ?? null,
+        },
+        runStatus: 'WAITING_APPROVAL',
+      }))
+      break
+    }
+    case 'checkpoint.created': {
+      const payload = event.payload ?? {}
+      const checkpoint = {
+        id: (payload.checkpoint_id as string) ?? '',
+        project_id: (payload.project_id as string) ?? '',
+        run_id: event.run_id,
+        label: (payload.label as string) ?? 'checkpoint',
+        commit_sha: (payload.commit_sha as string) ?? '',
+        files: (payload.files as string[]) ?? [],
+        created_at: (payload.timestamp as string) ?? '',
+      }
+      set((state) => ({
+        timeline: appendEntry(state.timeline, {
+          id: `checkpoint-${checkpoint.id}`,
+          role: 'system',
+          content: `Checkpoint created: ${checkpoint.label}`,
+          toolCards: [],
+        }),
+        checkpoints: state.checkpoints.some((c) => c.id === checkpoint.id)
+          ? state.checkpoints
+          : [checkpoint, ...state.checkpoints],
+      }))
+      break
+    }
+    case 'run.completed': {
+      const streamingText = get().streamingText
+      set((state) => ({
+        runStatus: 'COMPLETED',
+        pendingApproval: null,
+        timeline: flushStreamingToTimeline(state.timeline, streamingText, event.run_id),
+        streamingText: '',
+      }))
+      void get().refreshVram()
+      break
+    }
+    case 'run.failed': {
+      set((state) => {
+        const flushed = flushStreamingToTimeline(state.timeline, state.streamingText, event.run_id)
+        return {
+          runStatus: 'FAILED',
+          pendingApproval: null,
+          streamingText: '',
+          timeline: appendEntry(flushed, {
+            id: `error-${event.run_id}`,
+            role: 'system',
+            content: `Run failed: ${(event.payload.error as string) ?? 'unknown error'}`,
+            toolCards: [],
+          }),
+        }
+      })
+      break
+    }
+    case 'run.cancelled': {
+      set((state) => ({
+        runStatus: 'CANCELLED',
+        timeline: flushStreamingToTimeline(state.timeline, state.streamingText, event.run_id),
+        streamingText: '',
+        pendingApproval: null,
+      }))
+      break
+    }
+    case 'run.resumed': {
+      set({ runStatus: 'RUNNING', pendingApproval: null })
+      break
+    }
+    case 'vram.update': {
+      set({ vram: event.payload.vram as VramSnapshot })
+      break
+    }
+    default:
+      break
+  }
+}

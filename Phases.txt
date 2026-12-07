@@ -1,0 +1,84 @@
+Phase 1 — Core Runtime, Model Gateway & Stateful Loop
+Build:
+
+FastAPI backend bound strictly to 127.0.0.1 + React/TypeScript/Vite frontend with WebSocket event streaming.
+
+LlamaServerManager to boot, health-check, and cleanly swap llama-server.exe (-ctk q8_0 -ctv q8_0 -fa --jinja).
+
+Unified provider interface supporting llama.cpp (OpenAI-compatible), DSH/DeepSeek (with circuit breaker + secret redaction), and Gemini API.
+
+Minimal AgentState state machine persisted in SQLite (IDLE → RUNNING → WAITING_APPROVAL → COMPLETED/FAILED) plus 3 harmless test tools (system.get_time, system.vram_status, models.list).
+
+Exit Criteria: You can switch between local Qwen3.5 9B and a cloud model in the UI, see live VRAM usage, stream responses, and complete a 3-turn tool call that survives a backend restart.
+
+Phase 2 — Local Coding Agent & Safe Windows Execution
+Build:
+
+Project workspace manager with strict path canonicalization (commonpath check) and .aiignore/.gitignore filtering.
+
+Python interpreter resolver (configured → .venv/venv → uv/Poetry/Conda → Windows py launcher) executing via absolute python.exe path.
+
+Core coding tool pack: list_directory, search_files, search_content (ripgrep), read_file (line ranges), edit_file (Search/Replace blocks with fuzzy fallback), create_file, git.status/diff/checkpoint, and terminal.execute.
+
+Windows Job Object process runner with timeouts, env-var scrubbing, output head/tail truncation, and Tier 0–3 Permission Manager + UI diff/approval modal.
+
+Exit Criteria: On a real local repo, the agent locates a bug, proposes a Search/Replace edit, pauses for your approval, applies it after a Git shadow checkpoint, runs pytest in the detected .venv, and self-corrects on failure without leaving orphaned Windows processes.
+
+Phase 3 — Context Engineering, Skills, Sticky Discovery & Benchmarking
+Build:
+
+Cache-friendly ContextBuilder separating static prefix, pinned project rules (AGENTS.md), and append-only conversation/tool logs.
+
+Session-sticky capability packs (tools.list_packs, tools.enable_pack) + SKILL.md loader (Global / Project / Session scopes).
+
+Preview Effective Context inspector in Settings (exact token breakdown + redacted payload preview) and deterministic Loop Breaker.
+
+Local Benchmark Suite (10 real tasks): Automated runner testing Qwen3.5 9B Q4_K_M at 32K, 64K, and 86K contexts with Q8_0 vs Q4_0 KV cache—logging VRAM peak, TTFT, tok/s, patch success rate, and invalid tool calls.
+
+Exit Criteria: You have hard empirical numbers confirming the exact context ceiling and KV-cache setting for your RTX 5060 Ti 8GB before adding heavier subsystems.
+
+Phase 4 — MCP Ecosystem Integration
+Build:
+
+MCP Client Manager supporting stdio and HTTP transports, server start/stop/reconnect, health badges, and per-tool permission overrides.
+
+Schema normalizer mapping MCP tools into the unified namespaced registry (mcp.<server>.<tool>) as toggleable capability packs.
+
+First 3 verified integrations: Context7 (live docs), GitHub MCP, and Playwright MCP (with arbitrary JS eval disabled by default).
+
+Frontend MCP management page to add/edit configs and inspect tool schemas.
+
+Exit Criteria: The agent can query live library docs via Context7 or inspect a webpage via Playwright's accessibility tree using the exact same approval and logging pipeline as native tools.
+
+Phase 5 — Isolated Windows Desktop Automation
+Build:
+
+Separate local desktop-controller process communicating with the backend over localhost IPC (isolated crash domain).
+
+Hybrid semantic + coordinate tool pack: list_windows, focus_window, get_ui_tree (pywinauto/UI Automation), click_element, type_text, press_keys, capture_screen, plus coordinate fallbacks (PyAutoGUI).
+
+Post-action verification loop returning both pruned UI tree diffs and optional screenshots, plus an emergency global kill-switch hotkey (e.g., Ctrl+Shift+Esc / mouse corner failsafe) to immediately halt desktop actions.
+
+Exit Criteria: The agent can open a Windows app, navigate using accessibility labels, verify state changes visually or structurally, and halt instantly when the kill-switch is triggered.
+
+Phase 6 — Background Automation & Priority Resource Scheduler
+Build:
+
+Persistent job scheduler (APScheduler + SQLite job store) supporting cron triggers and filesystem watchers.
+
+GPU/Model Priority Queue (P1 Interactive > P2 Active Approved > P3 Scheduled > P4 Maintenance) integrated with the pynvml VRAM guard.
+
+Git worktree isolation for autonomous coding jobs so scheduled tasks commit to isolated branches/worktrees and queue a review notification instead of mutating your active working tree.
+
+Exit Criteria: A scheduled nightly test/review job runs automatically, yields cleanly within seconds if you start an interactive chat, and surfaces diffs/artifacts in the UI without disturbing your workspace.
+
+Phase 7 — LangGraph Multi-Agent Delegation, Persistent Memory & Tauri Packaging
+Build:
+
+Plug LangGraph into the Phase 1 AgentState contract specifically for multi-step specialist graphs (e.g., Researcher [Cloud] → Coder [Local/Cloud] → Independent Reviewer [Cloud]).
+
+Split structured Project Memory (SQLite architectural facts/conventions with manual edit/approval) from Conversation Compaction; optionally add LanceDB semantic indexing only if ripgrep + Tree-sitter fall short.
+
+Windows Credential Manager (DPAPI) for all API keys/MCP tokens, telemetry dashboard (tok/s, TTFT, cloud spend, VRAM history), and Tauri desktop packaging with backend lifecycle auto-management.
+
+Exit Criteria: Single installable Windows desktop app with encrypted secrets, clean shutdown of llama-server and MCP subprocesses on exit, and reproducible multi-agent workflows.

@@ -1,0 +1,159 @@
+/** Typed REST client for the Phase 1 backend. */
+
+import { apiUrl } from '../config/env'
+import type {
+  Checkpoint,
+  ChatMessage,
+  ModelProfile,
+  PersistedAgentState,
+  Project,
+  SessionSummary,
+  VramSnapshot,
+} from '../types'
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(apiUrl(path), {
+    headers: { 'Content-Type': 'application/json' },
+    ...init,
+  })
+  if (!response.ok) {
+    let detail = `${response.status} ${response.statusText}`
+    try {
+      const body = await response.json()
+      if (body && typeof body.detail === 'string') detail = body.detail
+    } catch {
+      /* keep the status text */
+    }
+    throw new Error(detail)
+  }
+  if (response.status === 204) return undefined as T
+  return (await response.json()) as T
+}
+
+export interface HealthResponse {
+  status: string
+  version: string
+  host: string
+  port: number
+  default_profile: string
+}
+
+export interface ModelsResponse {
+  default_profile: string
+  profiles: ModelProfile[]
+}
+
+export interface StartRunResponse {
+  run_id: string
+  session_id: string
+  status: string
+  profile_id: string
+}
+
+export const apiClient = {
+  health: () => request<HealthResponse>('/api/health'),
+
+  vram: () => request<VramSnapshot>('/api/telemetry/vram'),
+
+  listModels: () => request<ModelsResponse>('/api/models'),
+
+  switchModel: (profileId: string) =>
+    request<{ switched: boolean; profile_id: string; label: string }>('/api/models/switch', {
+      method: 'POST',
+      body: JSON.stringify({ profile_id: profileId }),
+    }),
+
+  listSessions: (projectId = '') =>
+    request<{ sessions: SessionSummary[]; count: number }>(
+      projectId ? `/api/sessions?project_id=${encodeURIComponent(projectId)}` : '/api/sessions',
+    ),
+
+  createSession: (title = 'New chat', projectId = '') =>
+    request<SessionSummary>('/api/sessions', {
+      method: 'POST',
+      body: JSON.stringify({ title, project_id: projectId }),
+    }),
+
+  renameSession: (sessionId: string, title: string) =>
+    request<SessionSummary>(`/api/sessions/${sessionId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ title }),
+    }),
+
+  deleteSession: (sessionId: string) =>
+    request<{ deleted: boolean }>(`/api/sessions/${sessionId}`, { method: 'DELETE' }),
+
+  listMessages: (sessionId: string) =>
+    request<{ messages: ChatMessage[]; count: number }>(`/api/sessions/${sessionId}/messages`),
+
+  getSessionState: async (sessionId: string): Promise<PersistedAgentState | null> => {
+    const response = await fetch(apiUrl(`/api/sessions/${sessionId}/state`), {
+      headers: { 'Content-Type': 'application/json' },
+    })
+    if (response.status === 404) return null
+    if (!response.ok) throw new Error(`${response.status} ${response.statusText}`)
+    return (await response.json()) as PersistedAgentState
+  },
+
+  startRun: (sessionId: string, message: string, profileId = '') =>
+    request<StartRunResponse>('/api/runs', {
+      method: 'POST',
+      body: JSON.stringify({ session_id: sessionId, message, profile_id: profileId }),
+    }),
+
+  approveRun: (runId: string) =>
+    request<{ run_id: string; status: string }>(`/api/runs/${runId}/approve`, { method: 'POST' }),
+
+  rejectRun: (runId: string, reason = '') =>
+    request<{ run_id: string; status: string }>(`/api/runs/${runId}/reject`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+
+  cancelRun: (runId: string) =>
+    request<{ run_id: string; status: string }>(`/api/runs/${runId}/cancel`, { method: 'POST' }),
+
+  listProjects: () => request<{ projects: Project[]; count: number }>('/api/projects'),
+
+  createProject: (root: string, name = '') =>
+    request<Project>('/api/projects', {
+      method: 'POST',
+      body: JSON.stringify({ root, name }),
+    }),
+
+  getProject: (projectId: string) => request<Project>(`/api/projects/${projectId}`),
+
+  deleteProject: (projectId: string) =>
+    request<{ deleted: boolean }>(`/api/projects/${projectId}`, { method: 'DELETE' }),
+
+  rescanProject: (projectId: string) =>
+    request<Project>(`/api/projects/${projectId}/rescan`, { method: 'POST' }),
+
+  updateProjectSettings: (
+    projectId: string,
+    settings: {
+      name?: string
+      python_interpreter?: string
+      secret_allowlist?: string[]
+      env_overrides?: Record<string, string>
+      tool_tiers?: Record<string, number>
+      auto_approve?: string[]
+      denied?: string[]
+    },
+  ) =>
+    request<Project>(`/api/projects/${projectId}/settings`, {
+      method: 'PATCH',
+      body: JSON.stringify(settings),
+    }),
+
+  listCheckpoints: (projectId: string) =>
+    request<{ checkpoints: Checkpoint[]; count: number }>(`/api/projects/${projectId}/checkpoints`),
+
+  rollbackCheckpoint: (projectId: string, checkpointId: string) =>
+    request<{
+      rolled_back: boolean
+      checkpoint_id: string
+      project_id: string
+      restored_files: string[]
+    }>(`/api/projects/${projectId}/checkpoints/${checkpointId}/rollback`, { method: 'POST' }),
+}
