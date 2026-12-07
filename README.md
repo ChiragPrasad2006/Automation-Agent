@@ -327,6 +327,9 @@ must include more surrounding context rather than have the edit guessed. When
 whitespace or line endings differ, a normalized match is attempted as a
 fallback.
 
+The file's original line endings are preserved, so a one-line fix in a CRLF
+file stays a one-line fix in `git diff` instead of rewriting every line.
+
 Before the run pauses in `WAITING_APPROVAL`, the resulting unified diff is
 computed and attached to the pending approval (and persisted in `AgentState`),
 so the UI shows the exact patch you are approving. Reloading the page during

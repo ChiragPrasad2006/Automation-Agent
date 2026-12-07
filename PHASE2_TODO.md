@@ -41,6 +41,7 @@ no desktop UI automation, no LangGraph, no Tauri Rust bindings.
       `filesystem.list_directory|search_files|search_content|read_file`
 - [x] 4.3 `backend/tools/filesystem.py` — `edit_file` (search/replace blocks),
       `create_file`, `delete_file`, `move_file` + pre-approval unified diff
+      (original line endings preserved so the preview matches `git diff`)
 - [x] 4.4 `backend/tools/git_tools.py` — `git.get_status|get_diff|create_checkpoint`
 - [x] 4.5 `backend/tools/terminal_tools.py` — `terminal.execute`,
       `python.run_script`, `tests.run`, `terminal.read_output_chunk`
@@ -80,7 +81,7 @@ no desktop UI automation, no LangGraph, no Tauri Rust bindings.
 
 | Check | Command | Result |
 | ----- | ------- | ------ |
-| Backend test suite | `.venv\Scripts\python.exe -m pytest tests/ -q` | **149 passed** (47 Phase 1 + 102 Phase 2), stable over repeated runs |
+| Backend test suite | `.venv\Scripts\python.exe -m pytest tests/ -q` | **152 passed** (47 Phase 1 + 105 Phase 2), stable over repeated runs |
 | Lint (pyflakes rules) | `uvx ruff check backend/ tests/ scripts/ --select F,E9` | **clean** |
 | Frontend types | `cd frontend && npx tsc --noEmit` | **clean** |
 | Frontend build | `cd frontend && npm run build` | **built in 873ms** |

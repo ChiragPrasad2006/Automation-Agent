@@ -281,6 +281,101 @@ def test_edit_file_rejects_a_missing_block(context) -> None:
     assert "not found" in message
 
 
+def test_edit_file_preserves_crlf_line_endings(tmp_path: Path) -> None:
+    """A CRLF file must keep CRLF endings.
+
+    Rewriting it with LF would change every line of the file, so the diff the
+    user approved would not match what git reports afterwards.
+    """
+    root = tmp_path / "crlf"
+    root.mkdir()
+    original = b"def add(a, b):\r\n    return a - b\r\n"
+    (root / "calc.py").write_bytes(original)
+
+    context = build_context(project_root=str(root))
+    result = edit_file(
+        "calc.py",
+        [EditBlock(search="    return a - b", replace="    return a + b")],
+        context=context,
+    )
+    assert result["changed"] is True
+    assert result["newline"] == "crlf"
+
+    after = (root / "calc.py").read_bytes()
+    assert after == b"def add(a, b):\r\n    return a + b\r\n"
+    assert b"\r\n" in after
+    assert after.replace(b"\r\n", b"").count(b"\n") == 0
+
+
+def test_edit_file_preserves_lf_line_endings(tmp_path: Path) -> None:
+    root = tmp_path / "lf"
+    root.mkdir()
+    (root / "calc.py").write_bytes(b"def add(a, b):\n    return a - b\n")
+
+    context = build_context(project_root=str(root))
+    result = edit_file(
+        "calc.py",
+        [EditBlock(search="    return a - b", replace="    return a + b")],
+        context=context,
+    )
+    assert result["newline"] == "lf"
+    assert (root / "calc.py").read_bytes() == b"def add(a, b):\n    return a + b\n"
+
+
+def test_crlf_preview_matches_what_git_reports(tmp_path: Path) -> None:
+    """The approved diff must match the change git actually sees.
+
+    With ``core.autocrlf=false`` a repository stores the line endings
+    verbatim, so a CRLF file rewritten with LF shows up as *every* line
+    changed.  The preview would then promise a one-line fix while git
+    reports a whole-file rewrite.
+    """
+    import subprocess
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "calc.py").write_bytes(
+        b"def add(a, b):\r\n    return a - b\r\n\r\ndef sub(a, b):\r\n    return a - b\r\n"
+    )
+    for args in (
+        ["init", "-q"],
+        ["config", "user.email", "agent@example.com"],
+        ["config", "user.name", "Agent"],
+        # Store the line endings verbatim, like a repo without autocrlf.
+        ["config", "core.autocrlf", "false"],
+    ):
+        subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(root), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(root), "commit", "-qm", "init"], check=True, capture_output=True
+    )
+
+    context = build_context(project_root=str(root))
+    block = EditBlock(
+        search="def add(a, b):\r\n    return a - b",
+        replace="def add(a, b):\r\n    return a + b",
+    )
+    preview = preview_edit_file("calc.py", [block], context=context)
+    edit_file("calc.py", [block], context=context)
+
+    numstat = subprocess.run(
+        ["git", "-C", str(root), "diff", "--numstat"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    added, deleted, _name = numstat.split("\t")
+
+    preview_changed = sum(
+        1
+        for line in preview["diff"].splitlines()
+        if line.startswith(("+", "-")) and not line.startswith(("+++", "---"))
+    )
+    assert preview_changed == int(added) + int(deleted)
+    # A one-line fix must stay a one-line fix.
+    assert preview_changed == 2
+
+
 def test_edit_file_does_not_write_when_a_block_fails(context) -> None:
     before = (context.root_path / "src" / "app.py").read_text(encoding="utf-8")
     with pytest.raises(ToolInputError):

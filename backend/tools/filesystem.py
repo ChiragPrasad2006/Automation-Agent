@@ -468,12 +468,37 @@ def read_file(
     }
 
 
+def _detect_newline(path: Path) -> str:
+    """Return the dominant line ending of an existing file.
+
+    Windows projects commonly use CRLF.  Rewriting such a file with LF would
+    change every line in the file, so the diff the user approved would not
+    match what git reports afterwards.
+    """
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return "\n"
+    return "\r\n" if b"\r\n" in raw else "\n"
+
+
+def _apply_newline_style(content: str, newline: str) -> str:
+    """Convert LF-normalised content back to the file's original style."""
+    if newline == "\r\n":
+        return content.replace("\r\n", "\n").replace("\n", "\r\n")
+    return content.replace("\r\n", "\n")
+
+
 def _compute_edit(
     path: str,
     edits: Sequence[EditBlock],
     context: ExecutionContext | None,
-) -> tuple[WorkspaceGuard, Path, str, str]:
-    """Resolve the file and compute the new content (without writing)."""
+) -> tuple[WorkspaceGuard, Path, str, str, str]:
+    """Resolve the file and compute the new content (without writing).
+
+    Returns the guard, the target path, the original content, the updated
+    content (LF-normalised) and the file's original line-ending style.
+    """
     guard = guard_for(context)
     target = guard.resolve(path)
     if target.exists() and target.is_dir():
@@ -481,12 +506,13 @@ def _compute_edit(
     guard.ensure_not_secret(target, action="edit")
 
     original = _read_text_file(target) if target.exists() else ""
+    newline = _detect_newline(target) if target.exists() else "\n"
     updated = original
     for block in edits:
         updated = _apply_search_replace(
             updated, block.search, block.replace, path=_relative(guard, target)
         )
-    return guard, target, original, updated
+    return guard, target, original, updated, newline
 
 
 def preview_edit_file(
@@ -495,7 +521,7 @@ def preview_edit_file(
     context: ExecutionContext | None = None,
 ) -> dict[str, Any]:
     """Compute the unified diff of a pending edit (shown before approval)."""
-    guard, target, _original, updated = _compute_edit(path, edits, context)
+    guard, target, _original, updated, _newline = _compute_edit(path, edits, context)
     diff = unified_diff_for(guard, target, updated)
     return {
         "kind": "diff",
@@ -513,7 +539,7 @@ def edit_file(
     context: ExecutionContext | None = None,
 ) -> dict[str, Any]:
     """Apply search/replace blocks to a file."""
-    guard, target, original, updated = _compute_edit(path, edits, context)
+    guard, target, original, updated, newline = _compute_edit(path, edits, context)
     if original == updated:
         return {
             "path": _relative(guard, target),
@@ -523,12 +549,17 @@ def edit_file(
         }
     diff = unified_diff_for(guard, target, updated)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(updated, encoding="utf-8", newline="")
+    # Keep the file's original line endings so the change on disk stays as
+    # small as the diff the user approved.
+    target.write_text(
+        _apply_newline_style(updated, newline), encoding="utf-8", newline=""
+    )
     return {
         "path": _relative(guard, target),
         "changed": True,
         "diff": diff,
         "edits_applied": len(edits),
+        "newline": "crlf" if newline == "\r\n" else "lf",
     }
 
 
