@@ -311,7 +311,13 @@ class WorkspaceGuard:
         max_depth: int = 3,
         include_hidden: bool = False,
     ) -> Iterator[tuple[Path, int]]:
-        """Yield visible files and directories under the workspace root."""
+        """Yield visible files and directories under the workspace root.
+
+        "Visible" means: not ignored by the ignore rules **and** not a
+        secret-looking file.  Secret files must never be listed, searched or
+        walked — a pattern like ``*.pem`` or ``credentials.json`` is not a
+        hidden file, so the ignore rules alone do not exclude it.
+        """
         base = start or self.root
         base_depth = len(base.relative_to(self.root).parts) if base != self.root else 0
 
@@ -323,17 +329,20 @@ class WorkspaceGuard:
             except (OSError, PermissionError):
                 return
             for entry in entries:
-                if not include_hidden and entry.name.startswith("."):
-                    # Hidden entries stay visible when explicitly ignored by rules.
-                    if not self.is_ignored(entry, is_dir=entry.is_dir()):
-                        continue
                 try:
                     is_dir = entry.is_dir()
                 except OSError:
                     continue
+                if not include_hidden and entry.name.startswith("."):
+                    # Hidden entries stay visible when explicitly ignored by rules.
+                    if not self.is_ignored(entry, is_dir=is_dir):
+                        continue
                 if is_dir and entry.name in SKIP_DIRECTORIES:
                     continue
                 if self.is_ignored(entry, is_dir=is_dir):
+                    continue
+                if not is_dir and self.is_secret(entry):
+                    # Never expose the existence or contents of a secret file.
                     continue
                 yield entry, depth
                 if is_dir:

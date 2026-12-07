@@ -18,7 +18,10 @@ no desktop UI automation, no LangGraph, no Tauri Rust bindings.
       containment, `..`/UNC rejection, symlink-escape rejection
 - [x] 2.2 Secret file blocking (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`,
       `credentials.json`, `*secret*`) with an explicit allowlist escape hatch
-- [x] 2.3 `.gitignore` + `.aiignore` filtering
+- [x] 2.3 `.gitignore` + `.aiignore` filtering (also applied to the ripgrep path)
+- [x] 2.3b Secret files excluded from search results, file search and directory
+      listings — the secret patterns are not dotfiles, so they are not covered
+      by the hidden-file rule
 - [x] 2.4 `backend/security/policy.py` — formal 4-tier Permission Manager
       (Read/Modify/Execute/Sensitive) with per-project overrides
 
@@ -77,7 +80,7 @@ no desktop UI automation, no LangGraph, no Tauri Rust bindings.
 
 | Check | Command | Result |
 | ----- | ------- | ------ |
-| Backend test suite | `.venv\Scripts\python.exe -m pytest tests/ -q` | **138 passed** (47 Phase 1 + 91 Phase 2), stable over 2 consecutive runs |
+| Backend test suite | `.venv\Scripts\python.exe -m pytest tests/ -q` | **149 passed** (47 Phase 1 + 102 Phase 2), stable over repeated runs |
 | Lint (pyflakes rules) | `uvx ruff check backend/ tests/ scripts/ --select F,E9` | **clean** |
 | Frontend types | `cd frontend && npx tsc --noEmit` | **clean** |
 | Frontend build | `cd frontend && npm run build` | **built in 873ms** |

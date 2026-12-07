@@ -305,6 +305,10 @@ def _search_content_python(
             or fnmatch.fnmatch(_relative(guard, candidate), glob)
         ):
             continue
+        # Defence in depth: the walker already skips secrets, but never read
+        # one even if that rule is relaxed later.
+        if guard.is_secret(candidate):
+            continue
         if _is_binary(candidate):
             continue
         try:
@@ -354,6 +358,11 @@ def search_content(
             args.append("--ignore-case")
         if glob:
             args.extend(["--glob", glob])
+        # ripgrep only knows .gitignore/.ignore — teach it the .aiignore file
+        # so the agent never sees paths the user explicitly hid from it.
+        aiignore = guard.root / ".aiignore"
+        if aiignore.exists():
+            args.extend(["--ignore-file", str(aiignore)])
         args.extend(["--regexp", pattern, str(target)])
         try:
             completed = subprocess.run(  # noqa: S603
@@ -378,9 +387,17 @@ def search_content(
                 file_path = (data.get("path") or {}).get("text") or ""
                 line_number = data.get("line_number") or 0
                 snippet = (data.get("lines") or {}).get("text") or ""
+
+                # ripgrep does not know our secret rules — drop those hits here.
+                if not file_path:
+                    continue
+                candidate = Path(file_path)
+                if guard.is_secret(candidate) or guard.is_ignored(candidate):
+                    continue
+
                 matches.append(
                     {
-                        "file": _relative(guard, Path(file_path)),
+                        "file": _relative(guard, candidate),
                         "line": line_number,
                         "snippet": snippet.strip()[:400],
                     }

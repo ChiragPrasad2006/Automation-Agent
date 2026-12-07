@@ -41,6 +41,12 @@ def project(tmp_path: Path) -> Path:
     )
     (root / "README.md").write_text("# Project\n", encoding="utf-8")
     (root / ".env").write_text("SECRET=abc\n", encoding="utf-8")
+    # Non-hidden secret files: a pattern such as "*.pem" is not a dotfile,
+    # so hidden-file filtering alone does not exclude them.
+    (root / "server.pem").write_text("PRIVATE_KEY = abc123\n", encoding="utf-8")
+    (root / "credentials.json").write_text('{"api_key": "AKIA-SECRET"}\n', encoding="utf-8")
+    (root / "my_secret_notes.txt").write_text("TOKEN=hunter2\n", encoding="utf-8")
+    (root / "config.key").write_text("ssh-rsa AAAA-SECRET\n", encoding="utf-8")
     (root / "notes.log").write_text("ignored\n", encoding="utf-8")
     (root / ".gitignore").write_text("*.log\n", encoding="utf-8")
     return root
@@ -147,6 +153,77 @@ def test_search_content_skips_binary_files(context) -> None:
     binary.write_bytes(b"\x00def add\x00")
     result = search_content("def add", context=context)
     assert all("blob.bin" not in match["file"] for match in result["matches"])
+
+
+# ------------------------------------------------- secrets must stay invisible
+@pytest.mark.parametrize(
+    "name",
+    ["server.pem", "credentials.json", "my_secret_notes.txt", "config.key", ".env"],
+)
+def test_search_content_never_returns_secret_files(context, name: str) -> None:
+    """A secret must not leak through search results.
+
+    Secret patterns such as ``*.pem`` are not dotfiles, so hidden-file
+    filtering alone does not exclude them — the secret rules must.
+    """
+    result = search_content("SECRET", context=context)
+    leaked = [match for match in result["matches"] if match["file"] == name]
+    assert leaked == [], f"{name} leaked into search results: {leaked}"
+
+
+def test_search_content_does_not_leak_secret_values(context) -> None:
+    result = search_content("abc123", context=context)
+    assert result["count"] == 0
+    result = search_content("AKIA", context=context)
+    assert result["count"] == 0
+    result = search_content("hunter2", context=context)
+    assert result["count"] == 0
+
+
+def test_search_content_still_finds_normal_files(context) -> None:
+    """The secret filter must not over-block ordinary source files."""
+    result = search_content("def add", context=context)
+    assert result["count"] >= 2
+    assert all(not match["file"].endswith((".pem", ".key")) for match in result["matches"])
+
+
+def test_search_files_does_not_return_secret_files(context) -> None:
+    result = search_files("*.pem", context=context)
+    assert result["matches"] == []
+    result = search_files("credentials.json", context=context)
+    assert result["matches"] == []
+
+
+def test_list_directory_hides_secret_files(context) -> None:
+    """Listing a directory must not reveal that secret files exist."""
+    result = list_directory(".", context=context)
+    names = {entry["name"] for entry in result["entries"]}
+    for secret in ("server.pem", "credentials.json", "my_secret_notes.txt", "config.key"):
+        assert secret not in names
+    assert "app.py" in names
+
+
+def test_read_file_still_blocks_non_hidden_secrets(context) -> None:
+    with pytest.raises(SecretFileError):
+        read_file("server.pem", context=context)
+    with pytest.raises(SecretFileError):
+        read_file("credentials.json", context=context)
+
+
+def test_search_content_respects_aiignore(tmp_path: Path) -> None:
+    """The ripgrep path must honour .aiignore too, not just .gitignore."""
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / ".aiignore").write_text("hidden_by_ai/\n", encoding="utf-8")
+    (root / "hidden_by_ai").mkdir()
+    (root / "hidden_by_ai" / "note.py").write_text("NEEDLE = 1\n", encoding="utf-8")
+    (root / "visible.py").write_text("NEEDLE = 2\n", encoding="utf-8")
+
+    context = build_context(project_root=str(root))
+    result = search_content("NEEDLE", context=context)
+    files = {match["file"] for match in result["matches"]}
+    assert "visible.py" in files
+    assert "hidden_by_ai/note.py" not in files
 
 
 # ----------------------------------------------------------------- edit_file

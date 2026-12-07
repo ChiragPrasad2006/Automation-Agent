@@ -261,10 +261,13 @@ with `os.path.commonpath()` against the registered project root:
 
 * `..` traversal, UNC paths and absolute paths outside the root are rejected;
 * symlinks that point outside the workspace are rejected;
-* secret-looking files are never read, edited or searched — `.env`, `.env.*`,
-  `*.pem`, `*.key`, `id_rsa*`, `credentials.json`, `*secret*` — unless the file
-  is listed in the project's `secret_allowlist`;
-* `.gitignore` **and** an optional `.aiignore` are honoured.
+* secret-looking files are never read, edited, searched **or listed** — `.env`,
+  `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `credentials.json`, `*secret*` — unless
+  the file is listed in the project's `secret_allowlist`. Note that these
+  patterns are *not* dotfiles, so secret files are filtered by an explicit rule
+  rather than by the hidden-file rule;
+* `.gitignore` **and** an optional `.aiignore` are honoured — by the search
+  tools as well, including when ripgrep is used as the search engine.
 
 Create an `.aiignore` in the project root to hide extra paths from the agent
 (it uses the same syntax as `.gitignore`):
