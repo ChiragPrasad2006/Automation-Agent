@@ -30,6 +30,8 @@ class EventType(str, Enum):
     RUN_CANCELLED = "run.cancelled"
     RUN_RESUMED = "run.resumed"
     CHECKPOINT_CREATED = "checkpoint.created"
+    PACK_ENABLED = "pack.enabled"
+    SKILL_LOADED = "skill.loaded"
 
 
 class AgentEvent(BaseModel):

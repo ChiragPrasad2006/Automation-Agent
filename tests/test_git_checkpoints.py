@@ -94,7 +94,7 @@ def test_rollback_restores_the_original_file(repo: Path) -> None:
 
     restored = manager.rollback_checkpoint(checkpoint)
     assert (repo / "app.py").read_text(encoding="utf-8") == original
-    assert isinstance(restored, list)
+    assert "app.py" in restored
 
 
 def test_rollback_of_a_clean_checkpoint_restores_the_committed_state(repo: Path) -> None:

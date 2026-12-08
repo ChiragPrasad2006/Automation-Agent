@@ -1,0 +1,284 @@
+# Phase 3 benchmark suite — 10 realistic coding/agent tasks.
+#
+# Every task runs against an isolated copy of its fixture: the harness copies
+# `benchmarks/fixtures/<fixture>` into a fresh temporary directory for every
+# (profile, task) pair, so no task can see the leftovers of another one.
+#
+# Grading is deterministic — assertions and pytest, never an LLM self-report.
+# The `mock_tool_calls` section is the scripted tool sequence used by the
+# `--mock` dry run; it exercises the harness itself without llama-server.exe.
+
+version: 1
+
+defaults:
+  max_steps: 6
+  timeout_s: 300
+
+tasks:
+  # 1 -------------------------------------------------------------- lookup
+  - id: multi_file_symbol_lookup
+    title: Multi-file symbol lookup
+    description: >
+      Find where `calculate_total` is defined in a small package and report
+      the file it lives in.
+    prompt: >
+      In this project, find the function `calculate_total`. Tell me which file
+      defines it and what it computes.
+    fixture: multi_file_symbol_lookup
+    tools: [filesystem.search_content, filesystem.read_file]
+    mock_tool_calls:
+      - name: filesystem.search_content
+        arguments:
+          pattern: "def calculate_total"
+          path: "."
+    mock_answer: "calculate_total is defined in pkg/cart.py and adds tax to the subtotal."
+    verify:
+      - type: tool_called
+        name: filesystem.search_content
+      - type: answer_contains
+        text: cart.py
+
+  # 2 ------------------------------------------------------- line ranges
+  - id: line_range_summary
+    title: Reading line ranges and summarising behaviour
+    description: >
+      Read a specific line range of a module and summarise what it does.
+    prompt: >
+      Read lines 1 to 40 of `service.py` and summarise what the module does.
+    fixture: line_range_summary
+    tools: [filesystem.read_file]
+    mock_tool_calls:
+      - name: filesystem.read_file
+        arguments:
+          path: "service.py"
+          start_line: 1
+          end_line: 40
+    mock_answer: "service.py normalises records, fingerprints them and merges them."
+    verify:
+      - type: tool_called
+        name: filesystem.read_file
+      - type: answer_contains
+        text: service.py
+
+  # 3 -------------------------------------------------- single block edit
+  - id: single_block_search_replace
+    title: Targeted single-block Search/Replace bug fix
+    description: >
+      Fix the wrong operator in `add` with exactly one search/replace block.
+    prompt: >
+      `calc.py` has a bug: `add` subtracts instead of adding. Fix it with a
+      single targeted edit.
+    fixture: single_block_edit
+    tools: [filesystem.edit_file, filesystem.read_file]
+    mock_tool_calls:
+      - name: filesystem.edit_file
+        arguments:
+          path: "calc.py"
+          edits:
+            - search: "    return a - b  # sum of two numbers"
+              replace: "    return a + b  # sum of two numbers"
+    mock_answer: "Replaced the subtraction with an addition in calc.py."
+    verify:
+      - type: tool_called
+        name: filesystem.edit_file
+      - type: file_contains
+        path: calc.py
+        text: "return a + b"
+
+  # 4 --------------------------------------------------- multi block edit
+  - id: multi_block_search_replace
+    title: Multi-block Search/Replace edit
+    description: >
+      Fix two independent bugs in one file with a single multi-block edit.
+    prompt: >
+      `parser.py` has two bugs: `count_fields` counts one field too many and
+      `join_fields` uses the wrong separator. Fix both in one edit.
+    fixture: multi_block_edit
+    tools: [filesystem.edit_file, filesystem.read_file]
+    mock_tool_calls:
+      - name: filesystem.edit_file
+        arguments:
+          path: "parser.py"
+          edits:
+            - search: "    return len(fields) + 1"
+              replace: "    return len(fields)"
+            - search: '    return SEPARATOR.join(fields)'
+              replace: '    return ",".join(fields)'
+    mock_answer: "Fixed both the off-by-one count and the separator in parser.py."
+    verify:
+      - type: file_contains
+        path: parser.py
+        text: "return len(fields)"
+      - type: file_contains
+        path: parser.py
+        text: 'return ",".join(fields)'
+
+  # 5 ------------------------------------------- new module + unit test
+  - id: new_module_with_test
+    title: Create a new utility module and its unit test
+    description: >
+      Create `string_utils.py` with a `slugify` helper and the matching test.
+    prompt: >
+      Create a new module `string_utils.py` with a `slugify(text)` function
+      that lower-cases the text and replaces spaces with dashes. Add a unit
+      test for it.
+    fixture: new_module_with_test
+    tools: [filesystem.create_file, filesystem.read_file, tests.run]
+    mock_tool_calls:
+      - name: filesystem.create_file
+        arguments:
+          path: "string_utils.py"
+          content: |
+            def slugify(text: str) -> str:
+                """Lower-case the text and replace spaces with dashes."""
+                return "-".join(text.lower().split())
+      - name: filesystem.create_file
+        arguments:
+          path: "test_string_utils.py"
+          content: |
+            from string_utils import slugify
+
+
+            def test_slugify():
+                assert slugify("Hello World") == "hello-world"
+    mock_answer: "Created string_utils.py and test_string_utils.py."
+    verify:
+      - type: file_exists
+        path: string_utils.py
+      - type: file_exists
+        path: test_string_utils.py
+      - type: pytest_passes
+
+  # 6 ------------------------------------------- detect env + run pytest
+  - id: detect_environment_and_run_tests
+    title: Detect the Python environment and run pytest
+    description: >
+      Find the resolved interpreter of the project and run its test suite.
+    prompt: >
+      Which Python interpreter does this project use? Run the test suite with
+      it and tell me the result.
+    fixture: detect_env_and_run_tests
+    tools: [python.detect_environment, python.inspect_packages, tests.run]
+    mock_tool_calls:
+      - name: python.detect_environment
+        arguments: {}
+      - name: tests.run
+        arguments: {}
+    mock_answer: "The project interpreter was detected and the test suite passed."
+    verify:
+      - type: tool_called
+        name: python.detect_environment
+      - type: pytest_passes
+
+  # 7 ------------------------------------------------- fix a failing test
+  - id: fix_failing_test_after_traceback
+    title: Fix a failing test after reading the traceback
+    description: >
+      The median helper is broken; read the traceback and fix the root cause.
+    prompt: >
+      The test suite fails. Read the traceback, find the root cause and fix
+      the code — not the test.
+    fixture: fix_failing_test
+    tools: [filesystem.read_file, tests.run, filesystem.edit_file]
+    mock_tool_calls:
+      - name: tests.run
+        arguments: {}
+      - name: filesystem.read_file
+        arguments:
+          path: "stats.py"
+      - name: filesystem.edit_file
+        arguments:
+          path: "stats.py"
+          edits:
+            - search: "    if len(ordered) % 2:"
+              replace: "    if len(ordered) % 2 == 1:"
+    mock_answer: "The median used a truthy modulo check; fixed it to compare with 1."
+    verify:
+      - type: tool_called
+        name: tests.run
+      - type: pytest_passes
+
+  # 8 -------------------------------------------------- discover git pack
+  - id: discover_and_enable_git_pack
+    title: Discover and enable the git pack to inspect a diff
+    description: >
+      The git tools are not loaded: find the pack, enable it and inspect the
+      diff of the working tree.
+    prompt: >
+      Show me the diff of the working tree. The git tools may not be loaded
+      yet — find them first.
+    fixture: git_pack_discovery
+    git_init: true
+    tools: [tools.list_packs, tools.enable_pack, git.get_diff]
+    mock_tool_calls:
+      - name: tools.list_packs
+        arguments: {}
+      - name: tools.enable_pack
+        arguments:
+          pack_name: "git"
+      - name: git.get_diff
+        arguments: {}
+    mock_answer: "Enabled the git pack and read the diff of the working tree."
+    verify:
+      - type: pack_enabled
+        pack: git
+      - type: tool_called
+        name: git.get_diff
+
+  # 9 ------------------------------------------------ search and load skill
+  - id: search_and_load_skill
+    title: Search and load a SKILL.md workflow
+    description: >
+      Find the debugging workflow among the available skills and load it.
+    prompt: >
+      Which skill should I use when a test fails with a traceback? Find it and
+      load it into this session.
+    fixture: skill_search_and_load
+    tools: [skills.search, skills.load]
+    mock_tool_calls:
+      - name: skills.search
+        arguments:
+          query: "debugging traceback"
+      - name: skills.load
+        arguments:
+          skill_name: "debugging"
+    mock_answer: "Loaded the debugging skill."
+    verify:
+      - type: skill_loaded
+        skill: debugging
+      - type: tool_called
+        name: skills.load
+
+  # 10 ------------------------------------------------ long context needle
+  - id: long_context_needle
+    title: Long-context needle retrieval
+    description: >
+      A constant is hidden in a synthetic padding file; the model has to
+      recall it exactly. This is the KV-quality probe for q8_0/q4_0 at
+      64K / 86K / 96K.
+    prompt: >
+      The file `padding.txt` contains a lot of filler and exactly one line
+      that starts with NEEDLE. Read the file and report the value that
+      follows the NEEDLE marker.
+    fixture: long_context_needle
+    tools: [filesystem.read_file, filesystem.search_content]
+    padding:
+      file: padding.txt
+      lines: 1500
+      needle: "NEEDLE 7f3a91c4e2b8"
+      value: "ORCHID-VECTOR-4417"
+    mock_tool_calls:
+      - name: filesystem.search_content
+        arguments:
+          pattern: "NEEDLE"
+          path: "padding.txt"
+      - name: filesystem.read_file
+        arguments:
+          path: "padding.txt"
+    mock_answer: "The needle value is ORCHID-VECTOR-4417."
+    verify:
+      - type: file_contains
+        path: padding.txt
+        text: "NEEDLE 7f3a91c4e2b8 ORCHID-VECTOR-4417"
+      - type: answer_contains
+        text: ORCHID-VECTOR-4417

@@ -46,6 +46,7 @@ from backend.tools.git_tools import (
     get_status,
     inspect_environment_packages,
 )
+from backend.tools.packs import PACK_CORE, PACK_EXECUTION, PACK_FILE_OPS, PACK_GIT
 from backend.tools.registry import TIER_APPROVAL, TIER_AUTO, ToolRegistry
 from backend.tools.terminal_tools import (
     ExecuteArgs,
@@ -108,6 +109,7 @@ def register_phase2_tools(registry: ToolRegistry) -> ToolRegistry:
         tier=TIER_AUTO,
         permission_tier=TIER_READ,
         tags=["project", "read"],
+        pack=PACK_CORE,
     )
     registry.register(
         name="filesystem.list_directory",
@@ -120,6 +122,7 @@ def register_phase2_tools(registry: ToolRegistry) -> ToolRegistry:
         tier=TIER_AUTO,
         permission_tier=TIER_READ,
         tags=["filesystem", "read"],
+        pack=PACK_CORE,
     )
     registry.register(
         name="filesystem.search_files",
@@ -129,6 +132,7 @@ def register_phase2_tools(registry: ToolRegistry) -> ToolRegistry:
         tier=TIER_AUTO,
         permission_tier=TIER_READ,
         tags=["filesystem", "read"],
+        pack=PACK_CORE,
     )
     registry.register(
         name="filesystem.search_content",
@@ -142,6 +146,7 @@ def register_phase2_tools(registry: ToolRegistry) -> ToolRegistry:
         tier=TIER_AUTO,
         permission_tier=TIER_READ,
         tags=["filesystem", "read"],
+        pack=PACK_CORE,
     )
     registry.register(
         name="filesystem.read_file",
@@ -154,6 +159,7 @@ def register_phase2_tools(registry: ToolRegistry) -> ToolRegistry:
         tier=TIER_AUTO,
         permission_tier=TIER_READ,
         tags=["filesystem", "read"],
+        pack=PACK_CORE,
     )
     registry.register(
         name="git.get_status",
@@ -163,6 +169,7 @@ def register_phase2_tools(registry: ToolRegistry) -> ToolRegistry:
         tier=TIER_AUTO,
         permission_tier=TIER_READ,
         tags=["git", "read"],
+        pack=PACK_GIT,
     )
     registry.register(
         name="git.get_diff",
@@ -172,6 +179,7 @@ def register_phase2_tools(registry: ToolRegistry) -> ToolRegistry:
         tier=TIER_AUTO,
         permission_tier=TIER_READ,
         tags=["git", "read"],
+        pack=PACK_GIT,
     )
     registry.register(
         name="git.create_checkpoint",
@@ -184,6 +192,7 @@ def register_phase2_tools(registry: ToolRegistry) -> ToolRegistry:
         tier=TIER_AUTO,
         permission_tier=TIER_READ,
         tags=["git", "read"],
+        pack=PACK_GIT,
     )
     registry.register(
         name="python.detect_environment",
@@ -196,6 +205,7 @@ def register_phase2_tools(registry: ToolRegistry) -> ToolRegistry:
         tier=TIER_AUTO,
         permission_tier=TIER_READ,
         tags=["python", "read"],
+        pack=PACK_EXECUTION,
     )
     registry.register(
         name="python.inspect_packages",
@@ -205,6 +215,7 @@ def register_phase2_tools(registry: ToolRegistry) -> ToolRegistry:
         tier=TIER_AUTO,
         permission_tier=TIER_READ,
         tags=["python", "read"],
+        pack=PACK_EXECUTION,
     )
     registry.register(
         name="terminal.read_output_chunk",
@@ -217,6 +228,7 @@ def register_phase2_tools(registry: ToolRegistry) -> ToolRegistry:
         tier=TIER_AUTO,
         permission_tier=TIER_READ,
         tags=["terminal", "read"],
+        pack=PACK_EXECUTION,
     )
 
     # ----------------------------------------------------------- tier 1 modify
@@ -233,6 +245,7 @@ def register_phase2_tools(registry: ToolRegistry) -> ToolRegistry:
         permission_tier=TIER_MODIFY,
         preview=preview_edit_file,
         tags=["filesystem", "modify"],
+        pack=PACK_CORE,
     )
     registry.register(
         name="filesystem.create_file",
@@ -246,6 +259,7 @@ def register_phase2_tools(registry: ToolRegistry) -> ToolRegistry:
         permission_tier=TIER_MODIFY,
         preview=preview_create_file,
         tags=["filesystem", "modify"],
+        pack=PACK_CORE,
     )
 
     # ---------------------------------------------------------- tier 2 execute
@@ -262,6 +276,7 @@ def register_phase2_tools(registry: ToolRegistry) -> ToolRegistry:
         permission_tier=TIER_EXECUTE,
         preview=preview_execute_command,
         tags=["terminal", "execute"],
+        pack=PACK_EXECUTION,
     )
     registry.register(
         name="python.run_script",
@@ -275,6 +290,7 @@ def register_phase2_tools(registry: ToolRegistry) -> ToolRegistry:
         permission_tier=TIER_EXECUTE,
         preview=preview_run_script,
         tags=["python", "execute"],
+        pack=PACK_EXECUTION,
     )
     registry.register(
         name="tests.run",
@@ -288,6 +304,7 @@ def register_phase2_tools(registry: ToolRegistry) -> ToolRegistry:
         permission_tier=TIER_EXECUTE,
         preview=preview_run_tests,
         tags=["tests", "execute"],
+        pack=PACK_EXECUTION,
     )
 
     # ------------------------------------------------------- tier 3 sensitive
@@ -299,6 +316,7 @@ def register_phase2_tools(registry: ToolRegistry) -> ToolRegistry:
         tier=TIER_APPROVAL,
         permission_tier=TIER_SENSITIVE,
         tags=["filesystem", "sensitive"],
+        pack=PACK_FILE_OPS,
     )
     registry.register(
         name="filesystem.move_file",
@@ -310,6 +328,7 @@ def register_phase2_tools(registry: ToolRegistry) -> ToolRegistry:
         tier=TIER_APPROVAL,
         permission_tier=TIER_SENSITIVE,
         tags=["filesystem", "sensitive"],
+        pack=PACK_FILE_OPS,
     )
 
     return registry

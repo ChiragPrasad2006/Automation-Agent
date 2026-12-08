@@ -209,12 +209,14 @@ class GitManager:
         if not self.is_repo():
             raise GitError(f"{self.root} is not a git repository")
 
+        # Capture the changed paths before checkout makes the tree match commit_sha.
+        restored = self._git_optional("diff", "--name-only", commit_sha, "--")
+        files = [line.strip() for line in (restored.stdout if restored else "").splitlines()]
+
         completed = self._git_optional("checkout", commit_sha, "--", ".")
         if completed is None:
             raise GitError(f"Failed to restore checkpoint {commit_sha}")
 
-        restored = self._git_optional("diff", "--name-only", commit_sha, "--")
-        files = [line.strip() for line in (restored.stdout if restored else "").splitlines()]
         return [name for name in files if name]
 
     def rollback_checkpoint(self, checkpoint: Checkpoint) -> list[str]:

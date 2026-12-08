@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterable
 
 from pydantic import BaseModel, ValidationError
 
@@ -46,6 +46,12 @@ class ToolSpec:
     permission_tier: int | None = None
     # Optional pre-approval preview hook (used to build a unified diff).
     preview: Callable[..., Awaitable[Any] | Any] | None = None
+    # Phase 3 addition --------------------------------------------------
+    # The capability pack this tool belongs to.  Packs are the unit of
+    # session-sticky tool discovery: a pack is enabled once and stays
+    # enabled for the rest of the session, so the ``tools`` array sent to
+    # the model stays constant (preserving the llama.cpp KV prefix cache).
+    pack: str = "core"
 
     @property
     def effective_tier(self) -> int:
@@ -101,7 +107,7 @@ class ToolSpec:
             return None
         validated = self.validate(arguments)
         kwargs = _handler_kwargs(validated)
-        if context is not None and _accepts_context(self.handler, name="context"):
+        if context is not None and _accepts_context(self.preview, name="context"):
             kwargs["context"] = context
         result = self.preview(**kwargs)
         if inspect.isawaitable(result):
@@ -148,6 +154,7 @@ class ToolRegistry:
         tags: list[str] | None = None,
         permission_tier: int | None = None,
         preview: Callable[..., Awaitable[Any] | Any] | None = None,
+        pack: str = "core",
     ) -> ToolSpec:
         spec = ToolSpec(
             name=name,
@@ -158,6 +165,7 @@ class ToolRegistry:
             tags=tags or [],
             permission_tier=permission_tier,
             preview=preview,
+            pack=pack or "core",
         )
         self._tools[name] = spec
         return spec
@@ -183,6 +191,40 @@ class ToolRegistry:
 
     def schemas(self) -> list[ToolSchema]:
         return [spec.to_schema() for spec in self.all()]
+
+    def schemas_for_packs(
+        self,
+        packs: Iterable[str],
+        *,
+        denied: Iterable[str] = (),
+    ) -> list[ToolSchema]:
+        """Schemas of the tools belonging to the given packs.
+
+        Tools denied by the project policy are never part of the result, so
+        a denied tool can never leak into the request sent to the model.
+        """
+        wanted = {str(pack) for pack in packs}
+        blocked = {str(name) for name in denied}
+        return [
+            spec.to_schema()
+            for spec in self.all()
+            if spec.pack in wanted and spec.name not in blocked
+        ]
+
+    def specs_for_packs(
+        self,
+        packs: Iterable[str],
+        *,
+        denied: Iterable[str] = (),
+    ) -> list[ToolSpec]:
+        """The tool specs belonging to the given packs (denied ones removed)."""
+        wanted = {str(pack) for pack in packs}
+        blocked = {str(name) for name in denied}
+        return [
+            spec
+            for spec in self.all()
+            if spec.pack in wanted and spec.name not in blocked
+        ]
 
     def requires_approval(self, name: str) -> bool:
         spec = self.get(name)

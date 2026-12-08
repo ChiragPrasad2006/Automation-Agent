@@ -254,7 +254,7 @@ def run_tests(
     payload["interpreter"] = interpreter
     payload["runner"] = runner_name
     payload["summary"] = _summarize_pytest(result.stdout + result.stderr)
-    payload["passed"] = payload["summary"]["passed"] > 0 or result.exit_code == 0
+    payload["passed"] = result.ok and payload["summary"]["failed"] == 0 and payload["summary"]["errors"] == 0
     return payload
 
 
@@ -267,7 +267,12 @@ def preview_run_tests(
     """Describe the test command that will run (shown before approval)."""
     interpreter = _interpreter(context) if context else ""
     guard = guard_for(context)
-    command = f"{interpreter} -m pytest {target} {' '.join(args or [])}".strip()
+    runner_name = _detect_test_runner(interpreter) or "pytest"
+    if runner_name == "unittest":
+        module = target.replace("\\", "/").removesuffix(".py").replace("/", ".") if target else ""
+        command = f"{interpreter} -m unittest {module} {' '.join(args or [])}".strip()
+    else:
+        command = f"{interpreter} -m pytest {target} {' '.join(args or [])}".strip()
     return {
         "kind": "command",
         "command": command,
@@ -284,13 +289,24 @@ def read_output_chunk(
     context: ExecutionContext | None = None,
 ) -> dict[str, Any]:
     """Read a slice of a saved command log."""
+    import os
     from backend.execution.command_runner import read_output_chunk as _read_chunk
 
     artifact_dir = "data/artifacts"
     if context is not None:
         artifact_dir = str(context.settings.get("artifact_dir") or artifact_dir)
-    name = log_id if log_id.endswith(".log") else f"{log_id}.log"
-    path = Path(artifact_dir) / name
+    base_dir = Path(artifact_dir).resolve()
+    raw_id = log_id.strip()
+    if not raw_id or "/" in raw_id or "\\" in raw_id or ".." in raw_id or ":" in raw_id:
+        raise ToolInputError(f"Invalid log_id: {log_id!r}")
+    name = raw_id if raw_id.endswith(".log") else f"{raw_id}.log"
+    path = (base_dir / name).resolve(strict=False)
+    try:
+        common = os.path.commonpath([str(base_dir), str(path)])
+    except ValueError as exc:
+        raise ToolInputError(f"Invalid log_id: {log_id!r}") from exc
+    if os.path.normcase(common) != os.path.normcase(str(base_dir)) or path.parent != base_dir:
+        raise ToolInputError(f"Invalid log_id: {log_id!r}")
     try:
         return _read_chunk(path, offset=offset, limit=limit)
     except FileNotFoundError as exc:

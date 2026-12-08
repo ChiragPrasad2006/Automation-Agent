@@ -93,6 +93,14 @@ class AgentState(BaseModel):
     pending_tool_calls: list[ToolCall] = Field(default_factory=list)
     tool_call_counts: dict[str, int] = Field(default_factory=dict)
     error: str | None = None
+    # Phase 3 additions ------------------------------------------------
+    # Session-sticky tool discovery.  Both lists are plain JSON arrays so
+    # the whole state keeps round-tripping through SQLite unchanged.
+    enabled_packs: list[str] = Field(default_factory=list)
+    loaded_skills: list[str] = Field(default_factory=list)
+    # When disabled, every registered tool is exposed (the Phase 1/2
+    # behaviour) instead of only the enabled capability packs.
+    dynamic_discovery_enabled: bool = True
     created_at: str = Field(default_factory=utc_now)
     updated_at: str = Field(default_factory=utc_now)
 

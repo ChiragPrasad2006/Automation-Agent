@@ -9,6 +9,8 @@ from backend.core.events import EventBus
 from backend.core.orchestrator import Orchestrator
 from backend.providers.gateway import ModelGateway, ProviderRouter, VramTelemetry
 from backend.providers.llama_manager import LlamaServerManager
+from backend.skills.manager import SkillManager
+from backend.skills.manager import get_skill_manager as get_default_skill_manager
 from backend.storage.repository import Repository
 from backend.tools.registry import ToolRegistry
 
@@ -47,3 +49,11 @@ def get_llama_manager(request: Request) -> LlamaServerManager:
 
 def get_vram(request: Request) -> VramTelemetry:
     return request.app.state.vram
+
+
+def get_skill_manager(request: Request) -> SkillManager:
+    manager = getattr(request.app.state, "skill_manager", None)
+    if manager is None:
+        manager = get_default_skill_manager()
+        request.app.state.skill_manager = manager
+    return manager

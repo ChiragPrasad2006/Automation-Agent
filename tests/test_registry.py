@@ -128,3 +128,16 @@ async def test_registry_rejects_malformed_json_payload() -> None:
     register_builtin_tools(registry)
     with pytest.raises(ToolValidationError):
         await registry.execute("system.get_time", {"__invalid_json__": "{bad"})
+
+
+async def test_preview_call_inspects_preview_signature_not_handler() -> None:
+    registry = ToolRegistry()
+    registry.register(
+        name="custom.preview_mismatch",
+        description="Preview takes no context while handler does",
+        args_model=EchoArgs,
+        handler=lambda message, context=None: {"message": message},
+        preview=lambda message: {"kind": "text", "content": message},
+    )
+    preview = await registry.preview("custom.preview_mismatch", {"message": "hi"}, context="ctx")
+    assert preview == {"kind": "text", "content": "hi"}

@@ -438,3 +438,63 @@ async def test_terminal_command_preview_is_attached(
     assert "--version" in preview["command"]
     assert preview["cwd"]
     assert preview["timeout"] == 60
+
+
+async def test_denied_tool_is_blocked_without_approval_or_execution(
+    repository: Repository, project: Path
+) -> None:
+    turns = [
+        ("", [ToolCall(id="c1", name="filesystem.read_file", arguments={"path": "calc.py"})]),
+        ("done", []),
+    ]
+    orchestrator, _ = build_orchestrator(repository, turns)
+    binding = await register_project(repository, project)
+    await repository.update_project(
+        binding["project"]["id"],
+        permissions={"tool_tiers": {}, "auto_approve": [], "denied": ["filesystem.read_file"]},
+    )
+
+    state = await orchestrator.start_run(session_id=binding["session_id"], user_message="read")
+    await orchestrator.run(state)
+    assert state.status is RunStatus.COMPLETED
+    tool_messages = [m for m in state.messages if m.role == "tool"]
+    payload = json.loads(tool_messages[0].content)
+    assert "denied" in payload["error"].lower()
+
+
+async def test_checkpoint_not_duplicated_across_orchestrator_restart(
+    repository: Repository, project: Path
+) -> None:
+    turns = [
+        (
+            "",
+            [
+                ToolCall(
+                    id="c1",
+                    name="filesystem.edit_file",
+                    arguments={
+                        "path": "calc.py",
+                        "edits": [{"search": "a - b", "replace": "a + b"}],
+                    },
+                )
+            ],
+        ),
+        ("", [ToolCall(id="c2", name="tests.run", arguments={"target": "test_calc.py"})]),
+        ("done", []),
+    ]
+    orchestrator1, _ = build_orchestrator(repository, turns)
+    binding = await register_project(repository, project)
+    project_id = binding["project"]["id"]
+
+    state = await orchestrator1.start_run(session_id=binding["session_id"], user_message="fix")
+    await orchestrator1.run(state)
+    assert state.status is RunStatus.WAITING_APPROVAL
+    paused = await orchestrator1.approve(state.run_id)
+    assert paused.status is RunStatus.WAITING_APPROVAL
+    assert len(await repository.list_checkpoints(project_id)) == 1
+
+    # Simulate a backend restart with a fresh Orchestrator instance.
+    orchestrator2, _ = build_orchestrator(repository, turns[2:])
+    finished = await orchestrator2.approve(state.run_id)
+    assert finished.status is RunStatus.COMPLETED
+    assert len(await repository.list_checkpoints(project_id)) == 1

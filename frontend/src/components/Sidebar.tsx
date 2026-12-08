@@ -122,6 +122,12 @@ export function Sidebar(): JSX.Element {
         >
           Models
         </button>
+        <button
+          className={`nav-item ${view === 'skills' ? 'nav-item-active' : ''}`}
+          onClick={() => setView('skills')}
+        >
+          Skills
+        </button>
       </nav>
 
       <WorkspaceList />

@@ -15,6 +15,8 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.api.routes import health, models, projects, runs, sessions
+from backend.api.routes import context as context_routes
+from backend.api.routes import skills as skills_routes
 from backend.api.ws import router as ws_router
 from backend.config import Settings, get_profiles, get_settings, load_profiles
 from backend.core.events import EventBus
@@ -23,9 +25,11 @@ from backend.providers.gateway import ModelGateway, ProviderRouter, VramTelemetr
 from backend.providers.llama_manager import LlamaServerManager
 from backend.providers.privacy import SecretRedactor
 from backend.security.policy import PermissionManager
+from backend.skills.manager import get_skill_manager
 from backend.storage.db import init_db
 from backend.storage.repository import Repository
 from backend.tools.builtin_phase1 import register_builtin_tools
+from backend.tools.discovery import register_discovery_tools
 from backend.tools.phase2 import register_phase2_tools
 from backend.tools.registry import ToolRegistry
 
@@ -68,6 +72,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             llama_status=lambda: asdict(llama_manager.status),
         )
         register_phase2_tools(registry)
+        register_discovery_tools(registry)
+
+        skill_manager = get_skill_manager()
+        skill_manager.repository = repository
 
         orchestrator = Orchestrator(
             gateway=gateway,
@@ -77,6 +85,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             max_steps=resolved.max_steps,
             default_profile_id=resolved.default_profile,
             permission_manager=PermissionManager(),
+            skill_manager=skill_manager,
+            redactor=redactor,
         )
 
         app.state.settings = resolved
@@ -89,6 +99,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.gateway = gateway
         app.state.registry = registry
         app.state.orchestrator = orchestrator
+        app.state.skill_manager = skill_manager
+        app.state.redactor = redactor
 
         telemetry_task = asyncio.create_task(_vram_loop(app, event_bus))
         app.state.telemetry_task = telemetry_task
@@ -131,6 +143,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(sessions.router)
     app.include_router(runs.router)
     app.include_router(projects.router)
+    app.include_router(skills_routes.router)
+    app.include_router(context_routes.router)
     app.include_router(ws_router)
     return app
 

@@ -2,12 +2,15 @@
 
 import { apiUrl } from '../config/env'
 import type {
+  CapabilityPack,
   Checkpoint,
   ChatMessage,
+  ContextPreview,
   ModelProfile,
   PersistedAgentState,
   Project,
   SessionSummary,
+  SkillMetadata,
   VramSnapshot,
 } from '../types'
 
@@ -156,4 +159,59 @@ export const apiClient = {
       project_id: string
       restored_files: string[]
     }>(`/api/projects/${projectId}/checkpoints/${checkpointId}/rollback`, { method: 'POST' }),
+
+  /* --------------------------------------------------------- Phase 3 */
+
+  listSkills: (projectId = '') =>
+    request<{
+      skills: SkillMetadata[]
+      count: number
+      project_root: string
+      global: SkillMetadata[]
+      project: SkillMetadata[]
+    }>(projectId ? `/api/skills?project_id=${encodeURIComponent(projectId)}` : '/api/skills'),
+
+  getSkill: (name: string, projectId = '') =>
+    request<SkillMetadata>(
+      `/api/skills/${encodeURIComponent(name)}${
+        projectId ? `?project_id=${encodeURIComponent(projectId)}` : ''
+      }`,
+    ),
+
+  listPacks: (sessionId = '') =>
+    request<{
+      packs: CapabilityPack[]
+      count: number
+      enabled_packs: string[]
+      loaded_skills?: string[]
+      all_packs: string[]
+    }>(sessionId ? `/api/tools/packs?session_id=${encodeURIComponent(sessionId)}` : '/api/tools/packs'),
+
+  enablePack: (sessionId: string, packName: string) =>
+    request<{
+      session_id: string
+      pack: string
+      description: string
+      tools: string[]
+      enabled_packs: string[]
+    }>(`/api/sessions/${sessionId}/packs`, {
+      method: 'POST',
+      body: JSON.stringify({ pack_name: packName }),
+    }),
+
+  loadSkill: (sessionId: string, skillName: string) =>
+    request<{
+      session_id: string
+      skill: string
+      scope: string
+      summary: string
+      loaded_skills: string[]
+      instructions: string
+    }>(`/api/sessions/${sessionId}/skills`, {
+      method: 'POST',
+      body: JSON.stringify({ skill_name: skillName }),
+    }),
+
+  contextPreview: (sessionId: string) =>
+    request<ContextPreview>(`/api/sessions/${sessionId}/context-preview`),
 }

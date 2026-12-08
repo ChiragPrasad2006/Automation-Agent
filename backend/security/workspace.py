@@ -308,6 +308,9 @@ class WorkspaceGuard:
         relative = self.relative(candidate)
         if relative in (".", ""):
             return False
+        parent_parts = relative.replace("\\", "/").split("/")[:-1]
+        if any(part in SKIP_DIRECTORIES or part in BASE_IGNORE_NAMES for part in parent_parts):
+            return True
 
         rules = self.ignore_rules(".gitignore")
         if rules.matches(relative, is_dir=is_dir):

@@ -58,6 +58,9 @@ export function HeaderBar(): JSX.Element {
   const runStatus = useAgentStore((s) => s.runStatus)
   const projects = useAgentStore((s) => s.projects)
   const activeProjectId = useAgentStore((s) => s.activeProjectId)
+  const enabledPacks = useAgentStore((s) => s.enabledPacks)
+  const loadedSkills = useAgentStore((s) => s.loadedSkills)
+  const setContextPreviewOpen = useAgentStore((s) => s.setContextPreviewOpen)
 
   const active = profiles.find((p) => p.id === activeProfileId)
   const providerBadge = active?.is_local ? 'LOCAL' : 'CLOUD'
@@ -88,9 +91,30 @@ export function HeaderBar(): JSX.Element {
           </span>
         )}
         <CheckpointPill />
+        {enabledPacks.length > 0 && (
+          <span className="pack-pills" title="Active capability packs">
+            {enabledPacks.map((pack) => (
+              <span key={pack} className="pack-pill">
+                {pack}
+              </span>
+            ))}
+          </span>
+        )}
+        {loadedSkills.length > 0 && (
+          <span className="skill-pill" title={`Loaded skills: ${loadedSkills.join(', ')}`}>
+            {loadedSkills.length} skill{loadedSkills.length === 1 ? '' : 's'}
+          </span>
+        )}
       </div>
 
       <div className="header-right">
+        <button
+          className="btn btn-small context-button"
+          onClick={() => setContextPreviewOpen(true)}
+          title="Inspect the effective context of this session"
+        >
+          Context
+        </button>
         <label className="model-select">
           <span className={`provider-badge ${active?.is_local ? 'badge-local' : 'badge-cloud'}`}>
             {providerBadge}

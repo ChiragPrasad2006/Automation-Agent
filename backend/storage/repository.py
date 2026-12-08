@@ -33,14 +33,30 @@ class Repository:
         title: str = "",
         profile_id: str = "",
         project_id: str = "",
+        *,
+        enabled_packs: list[str] | None = None,
+        loaded_skills: list[str] | None = None,
+        dynamic_discovery_enabled: bool = True,
     ) -> dict[str, Any]:
         session_id = new_id("sess")
         now = utc_now()
         async with self._session() as conn:
             await conn.execute(
-                "INSERT INTO sessions (id, title, profile_id, project_id, created_at, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (session_id, title, profile_id, project_id or "", now, now),
+                "INSERT INTO sessions (id, title, profile_id, project_id,"
+                " enabled_packs_json, loaded_skills_json,"
+                " dynamic_discovery_enabled, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    session_id,
+                    title,
+                    profile_id,
+                    project_id or "",
+                    json.dumps(list(enabled_packs or []), ensure_ascii=False),
+                    json.dumps(list(loaded_skills or []), ensure_ascii=False),
+                    1 if dynamic_discovery_enabled else 0,
+                    now,
+                    now,
+                ),
             )
             await conn.commit()
         return {
@@ -48,6 +64,9 @@ class Repository:
             "title": title,
             "profile_id": profile_id,
             "project_id": project_id or "",
+            "enabled_packs": list(enabled_packs or []),
+            "loaded_skills": list(loaded_skills or []),
+            "dynamic_discovery_enabled": bool(dynamic_discovery_enabled),
             "created_at": now,
             "updated_at": now,
         }
@@ -56,7 +75,7 @@ class Repository:
         async with self._session() as conn:
             cursor = await conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,))
             row = await cursor.fetchone()
-        return dict(row) if row else None
+        return self._session_row_to_dict(row) if row else None
 
     async def list_sessions(
         self,
@@ -75,11 +94,40 @@ class Repository:
                     (project_id, limit),
                 )
             rows = await cursor.fetchall()
-        return [dict(r) for r in rows]
+        return [self._session_row_to_dict(row) for row in rows]
+
+    @staticmethod
+    def _session_row_to_dict(row: Any) -> dict[str, Any]:
+        """Decode the JSON columns of a session row."""
+        item = dict(row)
+        item["enabled_packs"] = json.loads(item.pop("enabled_packs_json", "[]") or "[]")
+        item["loaded_skills"] = json.loads(item.pop("loaded_skills_json", "[]") or "[]")
+        item["dynamic_discovery_enabled"] = bool(
+            item.pop("dynamic_discovery_enabled", 1)
+        )
+        return item
 
     async def update_session(self, session_id: str, **fields: Any) -> None:
         allowed = {"title", "profile_id", "project_id"}
-        updates = {k: v for k, v in fields.items() if k in allowed}
+        updates: dict[str, Any] = {}
+        for key, value in fields.items():
+            if key in allowed and value is not None:
+                updates[key] = value
+        if "enabled_packs" in fields and fields["enabled_packs"] is not None:
+            updates["enabled_packs_json"] = json.dumps(
+                list(fields["enabled_packs"]), ensure_ascii=False
+            )
+        if "loaded_skills" in fields and fields["loaded_skills"] is not None:
+            updates["loaded_skills_json"] = json.dumps(
+                list(fields["loaded_skills"]), ensure_ascii=False
+            )
+        if (
+            "dynamic_discovery_enabled" in fields
+            and fields["dynamic_discovery_enabled"] is not None
+        ):
+            updates["dynamic_discovery_enabled"] = (
+                1 if fields["dynamic_discovery_enabled"] else 0
+            )
         if not updates:
             return
         assignments = ", ".join(f"{k} = ?" for k in updates)
@@ -89,6 +137,14 @@ class Repository:
                 f"UPDATE sessions SET {assignments}, updated_at = ? WHERE id = ?", values
             )
             await conn.commit()
+
+    async def set_session_packs(self, session_id: str, packs: list[str]) -> None:
+        """Persist the session-sticky capability packs."""
+        await self.update_session(session_id, enabled_packs=list(packs))
+
+    async def set_session_skills(self, session_id: str, skills: list[str]) -> None:
+        """Persist the session-sticky loaded skills."""
+        await self.update_session(session_id, loaded_skills=list(skills))
 
     async def touch_session(self, session_id: str) -> None:
         async with self._session() as conn:
@@ -395,6 +451,66 @@ class Repository:
         item["settings"] = json.loads(item.pop("settings_json", "{}") or "{}")
         item["permissions"] = json.loads(item.pop("permissions_json", "{}") or "{}")
         return item
+
+    # -------------------------------------------------------- skill activations
+    async def record_skill_activation(
+        self,
+        *,
+        session_id: str = "",
+        run_id: str = "",
+        skill_name: str,
+        scope: str = "global",
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Record that a skill was activated in a session."""
+        activation_id = new_id("skill")
+        now = utc_now()
+        async with self._session() as conn:
+            await conn.execute(
+                "INSERT INTO skill_activations (id, session_id, run_id, skill_name,"
+                " scope, reason, activated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    activation_id,
+                    session_id or "",
+                    run_id or "",
+                    skill_name,
+                    scope or "global",
+                    reason or "",
+                    now,
+                ),
+            )
+            await conn.commit()
+        return {
+            "id": activation_id,
+            "session_id": session_id or "",
+            "run_id": run_id or "",
+            "skill_name": skill_name,
+            "scope": scope or "global",
+            "reason": reason or "",
+            "activated_at": now,
+        }
+
+    async def list_skill_activations(
+        self,
+        session_id: str = "",
+        *,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """The recorded skill activations (newest first)."""
+        async with self._session() as conn:
+            if session_id:
+                cursor = await conn.execute(
+                    "SELECT * FROM skill_activations WHERE session_id = ?"
+                    " ORDER BY activated_at DESC LIMIT ?",
+                    (session_id, limit),
+                )
+            else:
+                cursor = await conn.execute(
+                    "SELECT * FROM skill_activations ORDER BY activated_at DESC LIMIT ?",
+                    (limit,),
+                )
+            rows = await cursor.fetchall()
+        return [dict(row) for row in rows]
 
     # --------------------------------------------------------------- checkpoints
     async def create_checkpoint(

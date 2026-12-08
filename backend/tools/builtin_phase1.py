@@ -11,6 +11,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from backend.tools.packs import PACK_CORE, PACK_META
 from backend.tools.registry import TIER_APPROVAL, TIER_AUTO, ToolRegistry
 
 
@@ -99,6 +100,7 @@ def register_builtin_tools(
         handler=_get_time,
         tier=TIER_AUTO,
         tags=["system"],
+        pack=PACK_CORE,
     )
     registry.register(
         name="system.get_vram_status",
@@ -110,6 +112,7 @@ def register_builtin_tools(
         handler=_get_vram_status,
         tier=TIER_AUTO,
         tags=["system"],
+        pack=PACK_CORE,
     )
     registry.register(
         name="models.list_profiles",
@@ -118,6 +121,7 @@ def register_builtin_tools(
         handler=_list_profiles,
         tier=TIER_AUTO,
         tags=["models"],
+        pack=PACK_META,
     )
     registry.register(
         name="system.echo_with_approval",
@@ -129,5 +133,6 @@ def register_builtin_tools(
         handler=_echo_with_approval,
         tier=TIER_APPROVAL,
         tags=["system", "approval"],
+        pack=PACK_CORE,
     )
     return registry

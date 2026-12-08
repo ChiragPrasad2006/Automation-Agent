@@ -30,6 +30,11 @@ class ExecutionContext:
     project_summary: dict[str, Any] = field(default_factory=dict)
     settings: dict[str, Any] = field(default_factory=dict)
     env_overrides: dict[str, str] = field(default_factory=dict)
+    # Phase 3 additions ------------------------------------------------
+    # The session-sticky discovery state.  Both are plain lists of strings
+    # so the context stays JSON-serialisable.
+    enabled_packs: list[str] = field(default_factory=list)
+    loaded_skills: list[str] = field(default_factory=list)
 
     @property
     def root_path(self) -> Path:
@@ -69,6 +74,8 @@ def build_context(
     project_summary: dict[str, Any] | None = None,
     settings: dict[str, Any] | None = None,
     env_overrides: dict[str, str] | None = None,
+    enabled_packs: list[str] | None = None,
+    loaded_skills: list[str] | None = None,
 ) -> ExecutionContext:
     """Create an :class:`ExecutionContext` with sane defaults."""
     return ExecutionContext(
@@ -82,6 +89,8 @@ def build_context(
         project_summary=dict(project_summary or {}),
         settings=dict(settings or {}),
         env_overrides=dict(env_overrides or {}),
+        enabled_packs=list(enabled_packs or []),
+        loaded_skills=list(loaded_skills or []),
     )
 
 

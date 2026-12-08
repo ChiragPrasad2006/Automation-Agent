@@ -7,7 +7,7 @@ from pathlib import Path
 
 import aiosqlite
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -17,6 +17,19 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS skill_activations (
+    id           TEXT PRIMARY KEY,
+    session_id   TEXT NOT NULL DEFAULT '',
+    run_id       TEXT NOT NULL DEFAULT '',
+    skill_name   TEXT NOT NULL,
+    scope        TEXT NOT NULL DEFAULT 'global',
+    reason       TEXT NOT NULL DEFAULT '',
+    activated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_skill_activations_session
+    ON skill_activations(session_id, activated_at);
 
 CREATE TABLE IF NOT EXISTS messages (
     id            TEXT PRIMARY KEY,
@@ -100,6 +113,7 @@ async def init_db(db_path: Path | str) -> None:
         await conn.execute("PRAGMA foreign_keys = ON")
         await conn.executescript(SCHEMA)
         await _migrate_sessions(conn)
+        await _migrate_phase3(conn)
         await conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         await conn.commit()
 
@@ -112,6 +126,25 @@ async def _migrate_sessions(conn: aiosqlite.Connection) -> None:
         await conn.execute(
             "ALTER TABLE sessions ADD COLUMN project_id TEXT NOT NULL DEFAULT ''"
         )
+
+
+async def _migrate_phase3(conn: aiosqlite.Connection) -> None:
+    """Idempotently add the Phase 3 session columns.
+
+    ``enabled_packs`` and ``loaded_skills`` hold the session-sticky discovery
+    state; ``dynamic_discovery_enabled`` is the fallback switch that exposes
+    every tool instead of only the enabled packs.
+    """
+    cursor = await conn.execute("PRAGMA table_info(sessions)")
+    columns = {row[1] for row in await cursor.fetchall()}
+    additions = (
+        ("enabled_packs_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("loaded_skills_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("dynamic_discovery_enabled", "INTEGER NOT NULL DEFAULT 1"),
+    )
+    for column, definition in additions:
+        if column not in columns:
+            await conn.execute(f"ALTER TABLE sessions ADD COLUMN {column} {definition}")
 
 
 

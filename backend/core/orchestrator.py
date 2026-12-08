@@ -12,7 +12,7 @@ import json
 import logging
 from typing import Any, Awaitable, Callable
 
-from backend.core.context_builder import ContextBuilder
+from backend.core.context_builder import DEFAULT_CONTEXT_LENGTH, ContextBuilder
 from backend.core.events import EventBus, EventType, make_event
 from backend.core.state import (
     AgentState,
@@ -26,21 +26,32 @@ from backend.core.state import (
 )
 from backend.providers.base import ChatRequest, DeltaType, ToolSchema
 from backend.providers.gateway import ModelGateway
+from backend.providers.privacy import SecretRedactor
 from backend.security.policy import (
     TIER_EXECUTE,
     TIER_MODIFY,
     TIER_SENSITIVE,
     PermissionManager,
 )
+from backend.skills.manager import SkillManager, get_skill_manager
 from backend.storage.repository import Repository
 from backend.tools.context import ExecutionContext, build_context
+from backend.tools.packs import (
+    ALWAYS_LOADED_PACKS,
+    classify_prompt,
+    get_pack,
+    normalize_enabled_packs,
+)
 from backend.tools.registry import ToolRegistry, ToolValidationError
 
 logger = logging.getLogger(__name__)
 
 EventSink = Callable[[AgentState, EventType, dict[str, Any]], Awaitable[None]]
 
-LOOP_REPEAT_LIMIT = 2  # same (tool, args) repeated more than this stops the run
+# The same (tool, canonical args) pair repeated this many times injects a
+# reflection hint; repeated once more the run stops cleanly.
+LOOP_REPEAT_LIMIT = 2
+LOOP_STOP_LIMIT = 3
 
 # Tools that mutate the workspace — a shadow checkpoint is created before the
 # first one of them runs in a given run.
@@ -61,6 +72,9 @@ class Orchestrator:
         default_profile_id: str = "",
         event_sink: EventSink | None = None,
         permission_manager: PermissionManager | None = None,
+        skill_manager: SkillManager | None = None,
+        dynamic_discovery_enabled: bool = True,
+        redactor: SecretRedactor | None = None,
     ) -> None:
         self.gateway = gateway
         self.registry = registry
@@ -71,10 +85,15 @@ class Orchestrator:
         self.default_profile_id = default_profile_id
         self.event_sink = event_sink
         self.permission_manager = permission_manager or PermissionManager()
+        self.skill_manager = skill_manager or get_skill_manager()
+        self.dynamic_discovery_enabled = dynamic_discovery_enabled
+        self.redactor = redactor or SecretRedactor()
         self._tasks: dict[str, asyncio.Task[AgentState]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         # Static, per-session data that is pinned into the system prompt.
         self._pinned_project: dict[str, dict[str, Any]] = {}
+        # The pinned skill instructions of every session (sorted by name).
+        self._pinned_skills: dict[str, list[dict[str, str]]] = {}
         # Runs that already got their automatic shadow checkpoint.
         self._checkpointed_runs: set[str] = set()
 
@@ -150,6 +169,8 @@ class Orchestrator:
             env_overrides={
                 str(k): str(v) for k, v in (settings.get("env_overrides") or {}).items()
             },
+            enabled_packs=list(state.enabled_packs),
+            loaded_skills=list(state.loaded_skills),
         )
 
     def _pin_project_summary(
@@ -219,6 +240,97 @@ class Orchestrator:
             metadata["project"] = pinned
         return metadata
 
+    # ------------------------------------------------------------------ skills
+    async def _session_project_root(self, session_id: str) -> str:
+        """The project root bound to a session (empty when unbound)."""
+        session = await self.repository.get_session(session_id)
+        project_id = (session or {}).get("project_id") or ""
+        if not project_id:
+            return ""
+        project = await self.repository.get_project(project_id)
+        return str((project or {}).get("root") or "")
+
+    def _pin_skills(
+        self,
+        session_id: str,
+        skill_names: list[str],
+        project_root: str = "",
+    ) -> list[dict[str, str]]:
+        """Pin the instructions of the loaded skills (sorted by name).
+
+        The block is deterministic: the skills are sorted by name, so the
+        pinned prefix never jitters between steps.
+        """
+        pinned: list[dict[str, str]] = []
+        for name in sorted({str(skill) for skill in skill_names if skill}):
+            try:
+                document = self.skill_manager.load(name, project_root)
+            except Exception as exc:  # noqa: BLE001 - a broken skill must not kill the run
+                logger.warning("Could not load skill %s: %s", name, exc)
+                continue
+            pinned.append({"name": document.name, "instructions": document.instructions})
+        self._pinned_skills[session_id] = pinned
+        return pinned
+
+    def _pinned_skill_block(self, session_id: str) -> list[dict[str, str]]:
+        """The skills pinned into the system prompt of a session."""
+        return list(self._pinned_skills.get(session_id) or [])
+
+    async def _ensure_pinned_skills(self, state: AgentState) -> list[dict[str, str]]:
+        """Repopulate pinned skills from disk when resuming after a restart."""
+        if state.loaded_skills and state.session_id not in self._pinned_skills:
+            project_root = await self._session_project_root(state.session_id)
+            return self._pin_skills(state.session_id, state.loaded_skills, project_root)
+        return self._pinned_skill_block(state.session_id)
+
+    # ------------------------------------------------------------------- packs
+    def _resolve_enabled_packs(
+        self,
+        session: dict[str, Any],
+        user_message: str = "",
+    ) -> list[str]:
+        """The sticky pack set of a session.
+
+        The packs stored on the session row are kept (sticky), the ones the
+        deterministic pre-classifier detects in the prompt are added, and the
+        always-loaded packs are always present.
+        """
+        stored = list(session.get("enabled_packs") or [])
+        detected = classify_prompt(user_message)
+        return normalize_enabled_packs([*stored, *detected])
+
+    def _active_tool_schemas(
+        self,
+        state: AgentState,
+        context: ExecutionContext | None = None,
+    ) -> list[ToolSchema]:
+        """The tool schemas exposed to the model for this step.
+
+        Only the enabled packs contribute schemas, and a tool denied by the
+        project policy is never exposed.
+        """
+        denied = set(context.policy.denied) if context is not None else set()
+        if not state.dynamic_discovery_enabled:
+            # The Phase 1/2 fallback: every registered tool is exposed.
+            return [
+                schema
+                for schema in self.registry.schemas()
+                if schema.name not in denied
+            ]
+        packs = normalize_enabled_packs(state.enabled_packs)
+        return self.registry.schemas_for_packs(packs, denied=denied)
+
+    def _context_length(self, profile_id: str) -> int:
+        """The context window of the active model profile."""
+        profiles = getattr(self.gateway, "profiles", None) or {}
+        profile = profiles.get(profile_id)
+        ctx = getattr(profile, "ctx_size", None) if profile is not None else None
+        try:
+            value = int(ctx) if ctx else 0
+        except (TypeError, ValueError):
+            value = 0
+        return value or DEFAULT_CONTEXT_LENGTH
+
     # ------------------------------------------------------------------- start
     async def start_run(
         self,
@@ -232,6 +344,18 @@ class Orchestrator:
         # Pin the static project summary before the first model turn so the
         # KV-cache prefix is identical for every step of the session.
         await self.pin_session_project(session_id)
+
+        session = await self.repository.get_session(session_id) or {}
+        # Session-sticky discovery state: the packs stored on the session row
+        # are kept, the deterministic pre-classifier may add more.
+        enabled_packs = self._resolve_enabled_packs(session, user_message)
+        loaded_skills = sorted({str(s) for s in (session.get("loaded_skills") or []) if s})
+        dynamic_discovery = bool(
+            session.get("dynamic_discovery_enabled", self.dynamic_discovery_enabled)
+        )
+        project_root = await self._session_project_root(session_id)
+        self._pin_skills(session_id, loaded_skills, project_root)
+
         prior = self._sanitize_history(await self.repository.list_chat_messages(session_id))
         state = AgentState(
             session_id=session_id,
@@ -239,6 +363,9 @@ class Orchestrator:
             status=RunStatus.RUNNING,
             max_steps=self.max_steps,
             messages=[*prior, ChatMessage(role="user", content=user_message)],
+            enabled_packs=enabled_packs,
+            loaded_skills=loaded_skills,
+            dynamic_discovery_enabled=dynamic_discovery,
         )
         if run_id:
             state.run_id = run_id
@@ -246,8 +373,28 @@ class Orchestrator:
             session_id=session_id, role="user", content=user_message, run_id=state.run_id
         )
         await self.repository.create_run(state.run_id, session_id, profile)
+        if session:
+            await self.repository.update_session(
+                session_id,
+                enabled_packs=enabled_packs,
+                loaded_skills=loaded_skills,
+                dynamic_discovery_enabled=dynamic_discovery,
+            )
         await self.repository.save_agent_state(state)
         await self.emit(state, EventType.RUN_STARTED, {"profile_id": profile})
+        # Announce non-always-loaded packs that the pre-classifier just enabled.
+        previously_enabled = set(session.get("enabled_packs") or []) | set(ALWAYS_LOADED_PACKS)
+        for pack_name in enabled_packs:
+            if pack_name not in previously_enabled:
+                await self.emit(
+                    state,
+                    EventType.PACK_ENABLED,
+                    {
+                        "pack": pack_name,
+                        "enabled_packs": enabled_packs,
+                        "source": "pre-classifier",
+                    },
+                )
         return state
 
     async def run(self, state: AgentState) -> AgentState:
@@ -262,7 +409,8 @@ class Orchestrator:
                 )
                 await self.repository.save_agent_state(state)
 
-                content, tool_calls = await self._call_model(state)
+                context = await self.build_execution_context(state)
+                content, tool_calls = await self._call_model(state, context)
 
                 if not tool_calls:
                     if content:
@@ -272,7 +420,7 @@ class Orchestrator:
 
                 await self._append_assistant_message(state, content, tool_calls)
 
-                pending = await self._handle_tool_calls(state, tool_calls)
+                pending = await self._handle_tool_calls(state, tool_calls, context)
                 if pending is not None:
                     # Pause cleanly: the loop exits and the run waits for the user.
                     state.pending_approval = pending
@@ -321,14 +469,24 @@ class Orchestrator:
             return state
 
     # --------------------------------------------------------------- model call
-    async def _call_model(self, state: AgentState) -> tuple[str, list[ToolCall]]:
+    async def _call_model(
+        self,
+        state: AgentState,
+        context: ExecutionContext | None = None,
+    ) -> tuple[str, list[ToolCall]]:
         """Stream one model turn; returns the text and the tool calls it requested."""
         history = [m for m in state.messages if m.role != "system"]
         # Pinned metadata excludes mutable per-step/per-run counters so llama.cpp
         # can reuse its KV prefix cache across tool-loop turns and session turns.
         metadata = self._pinned_metadata(state)
-        messages = self.context_builder.build(history, metadata)
-        tools: list[ToolSchema] = self.registry.schemas()
+        skills = await self._ensure_pinned_skills(state)
+        tools: list[ToolSchema] = self._active_tool_schemas(state, context)
+        messages = self.context_builder.build(
+            history,
+            metadata,
+            skills=skills,
+            context_length=self._context_length(state.profile_id),
+        )
         request = ChatRequest(messages=messages, tools=tools)
 
         text_parts: list[str] = []
@@ -362,10 +520,14 @@ class Orchestrator:
 
     # -------------------------------------------------------------- tool calls
     async def _handle_tool_calls(
-        self, state: AgentState, tool_calls: list[ToolCall]
+        self,
+        state: AgentState,
+        tool_calls: list[ToolCall],
+        context: ExecutionContext | None = None,
     ) -> PendingApproval | None:
         """Execute auto-approved tools; return a pending approval when one is due."""
-        context = await self.build_execution_context(state)
+        if context is None:
+            context = await self.build_execution_context(state)
         for index, call in enumerate(tool_calls):
             spec = self.registry.get(call.name)
             if spec is None:
@@ -397,23 +559,32 @@ class Orchestrator:
                 continue
 
             repeat_count = state.record_tool_call(call.name, call.arguments)
-            if repeat_count > LOOP_REPEAT_LIMIT:
+            if repeat_count >= LOOP_STOP_LIMIT:
                 reflection = (
                     f"Stop repeating tool '{call.name}' with identical arguments "
                     f"(seen {repeat_count} times). Give a different answer instead."
                 )
-                state.messages.append(ChatMessage(role="system", content=reflection))
-                await self.repository.add_message(
-                    session_id=state.session_id,
-                    role="system",
-                    content=reflection,
-                    run_id=state.run_id,
-                )
+                await self._append_reflection(state, reflection)
                 await self._record_tool_result(
                     state, call, {"error": "loop_detected", "reflection": reflection}, status="error"
                 )
                 state.status = RunStatus.COMPLETED
                 return None
+            if repeat_count == LOOP_REPEAT_LIMIT:
+                reflection = (
+                    f"You already called '{call.name}' with identical arguments. "
+                    "Try a different approach or ask the user for what you need."
+                )
+                await self._append_reflection(state, reflection)
+
+            if context.policy.is_denied(call.name):
+                await self._record_tool_result(
+                    state,
+                    call,
+                    {"error": f"Tool '{call.name}' is denied by project policy"},
+                    status="error",
+                )
+                continue
 
             if self._requires_approval(spec, context):
                 preview = await self._preview_tool_call(state, call, context)
@@ -427,6 +598,16 @@ class Orchestrator:
             await self._execute_tool(state, call, context=context)
 
         return None
+
+    async def _append_reflection(self, state: AgentState, reflection: str) -> None:
+        """Append a reflection hint to the history (never to the prefix)."""
+        state.messages.append(ChatMessage(role="system", content=reflection))
+        await self.repository.add_message(
+            session_id=state.session_id,
+            role="system",
+            content=reflection,
+            run_id=state.run_id,
+        )
 
     def _tier_for(self, spec: Any, context: ExecutionContext) -> int:
         """The formal Phase 2 tier of a tool under the active policy."""
@@ -470,6 +651,10 @@ class Orchestrator:
         if not context.has_project:
             return
         if state.run_id in self._checkpointed_runs:
+            return
+        existing = await self.repository.find_checkpoint_for_run(state.run_id)
+        if existing is not None:
+            self._checkpointed_runs.add(state.run_id)
             return
         tier = self._tier_for(self.registry.require(call.name), context)
         if tier not in CHECKPOINT_TRIGGER_TIERS:
@@ -526,8 +711,83 @@ class Orchestrator:
             payload = {"error": str(exc)}
             await self._record_tool_result(state, call, payload, status="error")
             return payload
+        await self._apply_discovery_effects(state, call, result, context)
         await self._record_tool_result(state, call, result, status="ok")
         return result
+
+    async def _apply_discovery_effects(
+        self,
+        state: AgentState,
+        call: ToolCall,
+        result: Any,
+        context: ExecutionContext,
+    ) -> None:
+        """Persist the effect of a discovery tool on the session.
+
+        ``tools.enable_pack`` pins a capability pack and ``skills.load`` pins
+        a skill's instructions.  Both are sticky for the rest of the session
+        and are announced over the WebSocket.
+        """
+        if not isinstance(result, dict):
+            return
+        action = str(result.get("action") or "")
+        if action == "enable_pack":
+            if result.get("already_enabled"):
+                return
+            packs = normalize_enabled_packs(list(result.get("enabled_packs") or []))
+            pack_name = str(result.get("pack") or "")
+            pack = get_pack(pack_name)
+            state.enabled_packs = packs
+            context.enabled_packs = list(packs)
+            await self.repository.update_session(
+                state.session_id, enabled_packs=packs
+            )
+            await self.repository.save_agent_state(state)
+            await self.emit(
+                state,
+                EventType.PACK_ENABLED,
+                {
+                    "pack": pack_name,
+                    "description": pack.description if pack else "",
+                    "tools": list(result.get("tools") or []),
+                    "enabled_packs": packs,
+                    "source": "tool",
+                },
+            )
+        elif action == "load_skill":
+            if result.get("already_loaded"):
+                return
+            skills = sorted({str(s) for s in (result.get("loaded_skills") or []) if s})
+            skill_meta = result.get("skill") or {}
+            skill_name = str(skill_meta.get("name") or "")
+            state.loaded_skills = skills
+            context.loaded_skills = list(skills)
+            await self.repository.update_session(
+                state.session_id, loaded_skills=skills
+            )
+            self._pin_skills(state.session_id, skills, context.project_root)
+            await self.repository.save_agent_state(state)
+            try:
+                await self.repository.record_skill_activation(
+                    session_id=state.session_id,
+                    run_id=state.run_id,
+                    skill_name=skill_name,
+                    scope=str(skill_meta.get("scope") or "global"),
+                    reason="skills.load",
+                )
+            except Exception as exc:  # noqa: BLE001 - logging must not break the run
+                logger.warning("Could not record skill activation: %s", exc)
+            await self.emit(
+                state,
+                EventType.SKILL_LOADED,
+                {
+                    "skill": skill_name,
+                    "scope": str(skill_meta.get("scope") or "global"),
+                    "summary": str(result.get("summary") or ""),
+                    "loaded_skills": skills,
+                    "source": "tool",
+                },
+            )
 
     async def _record_tool_result(
         self,
@@ -687,6 +947,143 @@ class Orchestrator:
         await self.repository.save_agent_state(state)
         await self.emit(state, EventType.RUN_CANCELLED, {"status": state.status.value})
         return state
+
+    # ------------------------------------------------------- session discovery
+    async def enable_pack(self, session_id: str, pack_name: str) -> dict[str, Any]:
+        """Enable a capability pack for a session (sticky)."""
+        pack = get_pack(pack_name)
+        if pack is None:
+            raise KeyError(f"Unknown capability pack: {pack_name}")
+        session = await self.repository.get_session(session_id)
+        if not session:
+            raise KeyError(f"Unknown session: {session_id}")
+
+        packs = normalize_enabled_packs(
+            [*(session.get("enabled_packs") or []), pack.name]
+        )
+        await self.repository.update_session(session_id, enabled_packs=packs)
+        state = await self.repository.get_agent_state_for_session(session_id)
+        payload = {
+            "pack": pack.name,
+            "description": pack.description,
+            "tools": list(pack.tools),
+            "enabled_packs": packs,
+            "source": "api",
+        }
+        if state is not None:
+            state.enabled_packs = packs
+            await self.repository.save_agent_state(state)
+            await self.emit(state, EventType.PACK_ENABLED, payload)
+        else:
+            event = make_event(EventType.PACK_ENABLED, "", **payload)
+            await self.event_bus.publish(session_id, event)
+        return payload
+
+    async def load_skill(self, session_id: str, skill_name: str) -> dict[str, Any]:
+        """Load a skill into a session (sticky)."""
+        session = await self.repository.get_session(session_id)
+        if not session:
+            raise KeyError(f"Unknown session: {session_id}")
+        project_root = await self._session_project_root(session_id)
+        document = self.skill_manager.load(skill_name, project_root)
+        skills = sorted(
+            {str(skill) for skill in (session.get("loaded_skills") or [])}
+            | {document.name}
+        )
+        await self.repository.update_session(session_id, loaded_skills=skills)
+        self._pin_skills(session_id, skills, project_root)
+
+        payload = {
+            "skill": document.name,
+            "scope": document.metadata.scope.value,
+            "summary": document.summary(),
+            "loaded_skills": skills,
+            "source": "api",
+        }
+        state = await self.repository.get_agent_state_for_session(session_id)
+        if state is not None:
+            state.loaded_skills = skills
+            await self.repository.save_agent_state(state)
+        try:
+            await self.repository.record_skill_activation(
+                session_id=session_id,
+                run_id=state.run_id if state is not None else "",
+                skill_name=document.name,
+                scope=document.metadata.scope.value,
+                reason="api",
+            )
+        except Exception as exc:  # noqa: BLE001 - logging must not break the request
+            logger.warning("Could not record skill activation: %s", exc)
+        if state is not None:
+            await self.emit(state, EventType.SKILL_LOADED, payload)
+        else:
+            event = make_event(EventType.SKILL_LOADED, "", **payload)
+            await self.event_bus.publish(session_id, event)
+        return {**payload, "instructions": document.instructions}
+
+    async def context_preview(self, session_id: str) -> dict[str, Any]:
+        """The effective context of a session, redacted and ready to display."""
+        session = await self.repository.get_session(session_id)
+        if not session:
+            raise KeyError(f"Unknown session: {session_id}")
+
+        project_id = str(session.get("project_id") or "")
+        project = await self.repository.get_project(project_id) if project_id else None
+        metadata: dict[str, Any] = {
+            "session_id": session_id,
+            "profile_id": str(session.get("profile_id") or ""),
+        }
+        pinned = self._pinned_project.get(session_id)
+        if pinned is None and project:
+            pinned = self._static_project_summary(project)
+        if pinned:
+            metadata["project"] = pinned
+
+        project_root = str((project or {}).get("root") or "")
+        skills = self._pinned_skill_block(session_id)
+        if not skills and session.get("loaded_skills"):
+            skills = self._pin_skills(
+                session_id, list(session.get("loaded_skills") or []), project_root
+            )
+
+        packs = normalize_enabled_packs(session.get("enabled_packs") or [])
+        dynamic = bool(
+            session.get("dynamic_discovery_enabled", self.dynamic_discovery_enabled)
+        )
+        denied: set[str] = set()
+        if project:
+            policy = PermissionManager(
+                project_overrides=project.get("permissions") or {}
+            ).resolve()
+            denied = set(policy.denied)
+        if dynamic:
+            schemas = self.registry.schemas_for_packs(packs, denied=denied)
+        else:
+            schemas = [
+                schema
+                for schema in self.registry.schemas()
+                if schema.name not in denied
+            ]
+
+        history = await self.repository.list_chat_messages(session_id)
+        preview = self.context_builder.preview(
+            history,
+            metadata,
+            skills=skills,
+            tool_schemas=schemas,
+            active_packs=packs,
+            context_length=self._context_length(
+                str(session.get("profile_id") or self.default_profile_id)
+            ),
+            redactor=self.redactor,
+        )
+        preview["session_id"] = session_id
+        preview["enabled_packs"] = packs
+        preview["loaded_skills"] = sorted(
+            {str(skill) for skill in (session.get("loaded_skills") or [])}
+        )
+        preview["dynamic_discovery_enabled"] = dynamic
+        return preview
 
     # ------------------------------------------------------------ background run
     def start_background(self, state: AgentState) -> asyncio.Task[AgentState]:

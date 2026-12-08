@@ -13,6 +13,9 @@ export interface SessionSummary {
   title: string
   profile_id: string
   project_id: string
+  enabled_packs?: string[]
+  loaded_skills?: string[]
+  dynamic_discovery_enabled?: boolean
   created_at: string
   updated_at: string
 }
@@ -86,6 +89,8 @@ export type AgentEventType =
   | 'run.cancelled'
   | 'run.resumed'
   | 'checkpoint.created'
+  | 'pack.enabled'
+  | 'skill.loaded'
   | 'vram.update'
   | 'ws.connected'
   | 'ws.ping'
@@ -201,4 +206,60 @@ export interface PersistedAgentState {
     preview?: ApprovalPreview | null
   } | null
   error: string | null
+}
+
+/* ------------------------------------------------------------- Phase 3 */
+
+export type SkillScope = 'global' | 'project' | 'session'
+
+export interface SkillMetadata {
+  name: string
+  description: string
+  scope: SkillScope
+  tags: string[]
+  recommended_packs: string[]
+  path: string
+  score?: number
+  summary?: string
+  instructions?: string
+}
+
+export interface CapabilityPack {
+  name: string
+  description: string
+  tools: string[]
+  always_loaded: boolean
+  enabled: boolean
+  keywords: string[]
+  tool_count?: number
+}
+
+export interface TokenBreakdown {
+  core_prompt: number
+  project_metadata: number
+  skills: number
+  tool_schemas: number
+  history: number
+  total: number
+  max_context: number
+  utilization_percent: number
+}
+
+export interface ContextPreview {
+  session_id: string
+  system_prompt: string
+  tool_schemas: Array<{
+    name: string
+    description: string
+    parameters: Record<string, unknown>
+  }>
+  active_packs: string[]
+  enabled_packs: string[]
+  loaded_skills: string[]
+  skills: SkillMetadata[]
+  trimmed_messages: number
+  estimated_tokens: number
+  tokens: TokenBreakdown
+  token_breakdown: TokenBreakdown
+  dynamic_discovery_enabled: boolean
 }

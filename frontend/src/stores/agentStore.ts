@@ -6,12 +6,15 @@ import { WsClient, type WsStatus } from '../services/wsClient'
 import type {
   AgentEvent,
   ApprovalPreview,
+  CapabilityPack,
   ChatMessage,
   Checkpoint,
+  ContextPreview,
   ModelProfile,
   PersistedAgentState,
   Project,
   SessionSummary,
+  SkillMetadata,
   TimelineEntry,
   ToolCallPayload,
   ToolCard,
@@ -26,7 +29,7 @@ interface PendingApproval {
   preview?: ApprovalPreview | null
 }
 
-export type AppView = 'chat' | 'models'
+export type AppView = 'chat' | 'models' | 'skills'
 
 interface AgentState {
   view: AppView
@@ -56,6 +59,15 @@ interface AgentState {
   addingProject: boolean
   rollbackBusy: boolean
 
+  // Phase 3 — capability packs, skills and the context preview
+  packs: CapabilityPack[]
+  enabledPacks: string[]
+  skills: SkillMetadata[]
+  loadedSkills: string[]
+  contextPreview: ContextPreview | null
+  contextPreviewOpen: boolean
+  skillsBusy: boolean
+
   bootstrap: () => Promise<void>
   selectSession: (sessionId: string) => Promise<void>
   newSession: () => Promise<void>
@@ -73,6 +85,12 @@ interface AgentState {
   rescanProject: (projectId: string) => Promise<void>
   refreshCheckpoints: (projectId?: string) => Promise<void>
   rollbackCheckpoint: (checkpointId: string) => Promise<void>
+
+  refreshDiscovery: () => Promise<void>
+  enablePack: (packName: string) => Promise<void>
+  loadSkill: (skillName: string) => Promise<void>
+  refreshContextPreview: () => Promise<void>
+  setContextPreviewOpen: (open: boolean) => void
 }
 
 let wsClient: WsClient | null = null
@@ -253,6 +271,14 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   addingProject: false,
   rollbackBusy: false,
 
+  packs: [],
+  enabledPacks: [],
+  skills: [],
+  loadedSkills: [],
+  contextPreview: null,
+  contextPreviewOpen: false,
+  skillsBusy: false,
+
   bootstrap: async () => {
     if (bootstrapPromise) return bootstrapPromise
     bootstrapPromise = (async () => {
@@ -299,6 +325,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   selectSession: async (sessionId: string) => {
     wsClient?.close()
     wsClient = null
+    const session = get().sessions.find((s) => s.id === sessionId)
     set({
       activeSessionId: sessionId,
       messages: [],
@@ -308,6 +335,9 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       pendingApproval: null,
       approvalBusy: false,
       streamingText: '',
+      enabledPacks: session?.enabled_packs ?? [],
+      loadedSkills: session?.loaded_skills ?? [],
+      contextPreview: null,
     })
     try {
       const [{ messages }, sessionState] = await Promise.all([
@@ -338,6 +368,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       if (session?.project_id) {
         await get().refreshCheckpoints(session.project_id)
       }
+      await get().refreshDiscovery()
     } catch (err) {
       set({ error: err instanceof Error ? err.message : String(err) })
     }
@@ -570,6 +601,90 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       set({ rollbackBusy: false })
     }
   },
+
+  // ----------------------------------------------------- Phase 3 discovery
+  refreshDiscovery: async () => {
+    const { activeSessionId, activeProjectId } = get()
+    set({ skillsBusy: true, error: null })
+    try {
+      const [packsPayload, skillsPayload] = await Promise.all([
+        apiClient.listPacks(activeSessionId),
+        apiClient.listSkills(activeProjectId),
+      ])
+      set({
+        packs: packsPayload.packs,
+        enabledPacks: packsPayload.enabled_packs,
+        loadedSkills:
+          activeSessionId && Array.isArray(packsPayload.loaded_skills)
+            ? packsPayload.loaded_skills
+            : get().loadedSkills,
+        skills: skillsPayload.skills,
+      })
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ skillsBusy: false })
+    }
+  },
+
+  enablePack: async (packName: string) => {
+    const { activeSessionId } = get()
+    if (!activeSessionId) return
+    set({ skillsBusy: true, error: null })
+    try {
+      const result = await apiClient.enablePack(activeSessionId, packName)
+      set((state) => ({
+        enabledPacks: result.enabled_packs,
+        packs: state.packs.map((pack) =>
+          pack.name === result.pack ? { ...pack, enabled: true } : pack,
+        ),
+      }))
+      await get().refreshContextPreview()
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ skillsBusy: false })
+    }
+  },
+
+  loadSkill: async (skillName: string) => {
+    const { activeSessionId } = get()
+    if (!activeSessionId) return
+    set({ skillsBusy: true, error: null })
+    try {
+      const result = await apiClient.loadSkill(activeSessionId, skillName)
+      set({ loadedSkills: result.loaded_skills })
+      await get().refreshContextPreview()
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ skillsBusy: false })
+    }
+  },
+
+  refreshContextPreview: async () => {
+    const { activeSessionId } = get()
+    if (!activeSessionId) return
+    try {
+      const preview = await apiClient.contextPreview(activeSessionId)
+      set({
+        contextPreview: preview,
+        enabledPacks: preview.enabled_packs?.length
+          ? preview.enabled_packs
+          : get().enabledPacks,
+        loadedSkills: preview.loaded_skills ?? get().loadedSkills,
+      })
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    }
+  },
+
+  setContextPreviewOpen: (open: boolean) => {
+    set({ contextPreviewOpen: open })
+    if (open) {
+      void get().refreshContextPreview()
+    }
+  },
 }))
 
 function connectWs(sessionId: string, set: SetState, get: GetState): void {
@@ -683,7 +798,7 @@ function handleEvent(event: AgentEvent, set: SetState, get: GetState): void {
         label: (payload.label as string) ?? 'checkpoint',
         commit_sha: (payload.commit_sha as string) ?? '',
         files: (payload.files as string[]) ?? [],
-        created_at: (payload.timestamp as string) ?? '',
+        created_at: (payload.timestamp as string) || event.timestamp || '',
       }
       set((state) => ({
         timeline: appendEntry(state.timeline, {
@@ -741,6 +856,39 @@ function handleEvent(event: AgentEvent, set: SetState, get: GetState): void {
     }
     case 'vram.update': {
       set({ vram: event.payload.vram as VramSnapshot })
+      break
+    }
+    case 'pack.enabled': {
+      const payload = event.payload ?? {}
+      const enabled = (payload.enabled_packs as string[]) ?? get().enabledPacks
+      const packName = (payload.pack as string) ?? ''
+      set((state) => ({
+        enabledPacks: enabled,
+        packs: state.packs.map((pack) =>
+          pack.name === packName ? { ...pack, enabled: true } : pack,
+        ),
+        timeline: appendEntry(state.timeline, {
+          id: `pack-${event.run_id}-${packName}`,
+          role: 'system',
+          content: `Capability pack enabled: ${packName}`,
+          toolCards: [],
+        }),
+      }))
+      break
+    }
+    case 'skill.loaded': {
+      const payload = event.payload ?? {}
+      const loaded = (payload.loaded_skills as string[]) ?? get().loadedSkills
+      const skillName = (payload.skill as string) ?? ''
+      set((state) => ({
+        loadedSkills: loaded,
+        timeline: appendEntry(state.timeline, {
+          id: `skill-${event.run_id}-${skillName}`,
+          role: 'system',
+          content: `Skill loaded: ${skillName}`,
+          toolCards: [],
+        }),
+      }))
       break
     }
     default:

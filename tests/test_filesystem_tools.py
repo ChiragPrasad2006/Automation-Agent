@@ -491,3 +491,29 @@ def test_phase2_tools_are_registered_with_the_right_tiers(registry: ToolRegistry
 def test_edit_tool_registers_a_preview_hook(registry: ToolRegistry) -> None:
     assert registry.require("filesystem.edit_file").preview is not None
     assert registry.require("filesystem.read_file").preview is None
+
+
+def test_search_content_works_on_a_single_file_and_blocks_secret_file(context) -> None:
+    hit = search_content("def add", path="src/app.py", context=context)
+    assert hit["count"] == 1
+    assert hit["matches"][0]["file"] == "src/app.py"
+
+    with pytest.raises(SecretFileError):
+        search_content("SECRET", path=".env", context=context)
+
+
+def test_search_content_ignores_nested_skip_directories(tmp_path: Path) -> None:
+    from backend.security.workspace import build_guard
+
+    root = tmp_path / "project"
+    (root / "node_modules" / "pkg").mkdir(parents=True)
+    (root / "node_modules" / "pkg" / "index.js").write_text("NEEDLE\n", encoding="utf-8")
+    (root / "app.js").write_text("NEEDLE\n", encoding="utf-8")
+
+    guard = build_guard(root)
+    assert guard.is_ignored(root / "node_modules" / "pkg" / "index.js") is True
+
+    ctx = build_context(project_root=str(root))
+    result = search_content("NEEDLE", context=ctx)
+    files = {match["file"] for match in result["matches"]}
+    assert files == {"app.js"}

@@ -24,20 +24,23 @@ Roadmap for later phases: [`Phases.txt`](Phases.txt).
 backend/
   main.py                 FastAPI entrypoint (127.0.0.1:8000) + lifespan hooks
   config.py               Pydantic settings + config/models.yaml loader
-  api/routes/             health, models, sessions, runs, projects
+  api/routes/             health, models, sessions, runs, projects, skills, context
   api/ws.py               /ws/sessions/{session_id} structured event stream
   core/                   state, events, context_builder, orchestrator
   providers/              base, llama_manager, openai_compat, gemini, privacy, gateway
   execution/              win_job (shared Job Object), command_runner (safe runner)
   projects/               scanner, environment (interpreter), git_manager (checkpoints)
   security/               workspace (path/secret/ignore guard), policy (4-tier manager)
+  skills/                 models, manager (SKILL.md discovery, ranking, loading)
   tools/                  registry, builtin_phase1, filesystem, git_tools,
-                          terminal_tools, phase2 (registration), context
+                          terminal_tools, phase2 (registration), packs, discovery, context
   storage/                db (aiosqlite), repository
 frontend/                 React 18 + TS + Vite (base './', Tauri-ready)
 config/models.yaml        the 5 model profiles
-tests/                    pytest suite (138 tests)
-scripts/                  verification helpers
+skills/global/            the global SKILL.md catalogue
+benchmarks/               tasks.yaml + the isolated task fixtures
+tests/                    pytest suite
+scripts/                  verification helpers + benchmark_models.py
 ```
 
 ---
@@ -384,6 +387,12 @@ The header pill also offers **Rollback** with a confirmation prompt.
 | POST   | `/api/runs/{id}/approve` | Approve the pending tool call and resume. |
 | POST   | `/api/runs/{id}/reject` | Reject it and resume. |
 | POST   | `/api/runs/{id}/cancel` | Cancel the run. |
+| GET    | `/api/skills` | Global + project skills (`?project_id=` filters). |
+| GET    | `/api/skills/{name}` | One skill with its full instructions. |
+| GET    | `/api/tools/packs` | Capability packs and their tools (`?session_id=` for the enabled state). |
+| POST   | `/api/sessions/{id}/packs` | `{"pack_name": "git"}` — enable a pack for the session. |
+| POST   | `/api/sessions/{id}/skills` | `{"skill_name": "debugging"}` — load a skill into the session. |
+| GET    | `/api/sessions/{id}/context-preview` | Redacted effective context + token breakdown. |
 | WS     | `/ws/sessions/{session_id}` | Structured event stream. |
 
 Every WebSocket frame has the same shape:
@@ -394,14 +403,15 @@ Every WebSocket frame has the same shape:
 
 Event types: `run.started`, `step.started`, `token.delta`, `tool.proposed`,
 `approval.required`, `tool.executed`, `run.completed`, `run.failed`,
-`run.cancelled`, `run.resumed`, `checkpoint.created`, `vram.update`.
+`run.cancelled`, `run.resumed`, `checkpoint.created`, `pack.enabled`,
+`skill.loaded`, `vram.update`.
 
 ---
 
 ## 8. Tests and verification
 
 ```powershell
-# Unit + API suite (138 tests: 47 Phase 1 + 91 Phase 2)
+# Unit + API suite (292 tests: 47 Phase 1 + 245 Phase 2)
 .\.venv\Scripts\python.exe -m pytest tests/ -q
 
 # Frontend typecheck and production build
@@ -428,15 +438,131 @@ Extra scripts verify things the unit tests cannot cover on their own:
 .\.venv\Scripts\python.exe scripts\verify_phase2_api.py
 ```
 
-`scripts\run_dev_with_mock_provider.py` starts the backend with a scripted
+`scripts/run_dev_with_mock_provider.py` starts the backend with a scripted
 provider so the whole UI flow can be exercised without a GPU or an API key.
 
 ---
 
-## 9. Phase 2 boundaries
+## 9. Phase 3 — context engineering, skills and capability packs
+
+### 9.1 Capability packs (session-sticky tool discovery)
+
+Every registered tool carries a `pack` tag. Only the enabled packs contribute
+their schemas to the request, so the model is not handed every tool
+definition on every turn — and the `tools` array stays **constant** across
+the turns of a session, which is what keeps the llama.cpp KV-cache prefix
+reusable.
+
+| Pack | Always loaded | Tools |
+| ---- | ------------- | ----- |
+| `core` | yes | `system.get_time`, `system.get_vram_status`, `project.get_info`, `filesystem.list_directory`, `filesystem.search_files`, `filesystem.search_content`, `filesystem.read_file`, `filesystem.edit_file`, `filesystem.create_file` |
+| `meta` | yes | `models.list_profiles`, `tools.list_packs`, `tools.enable_pack`, `skills.search`, `skills.load` |
+| `git` | no | `git.get_status`, `git.get_diff`, `git.create_checkpoint` |
+| `execution` | no | `python.detect_environment`, `python.inspect_packages`, `terminal.execute`, `python.run_script`, `tests.run`, `terminal.read_output_chunk` |
+| `file_ops` | no | `filesystem.delete_file`, `filesystem.move_file` |
+
+A pack is enabled in three ways, and once enabled it stays pinned for the
+rest of the session (stored on `AgentState` **and** on the `sessions` row):
+
+1. **The deterministic pre-classifier** — a pure keyword rule at run start
+   (no LLM call): `pytest` / `test` / `run` / `venv` / `traceback` enable
+   `execution`, `git` / `diff` / `commit` / `branch` enable `git`.
+2. **The model** calls `tools.enable_pack("git")`.
+3. **The user** calls `POST /api/sessions/{session_id}/packs`.
+
+Tools denied by the project policy are never part of the exposed schemas.
+
+Set `dynamic_discovery_enabled` to `false` on a session to fall back to the
+Phase 1/2 behaviour (every registered tool is exposed).
+
+### 9.2 Skills (`SKILL.md`)
+
+A skill is a directory with a `SKILL.md` file: YAML frontmatter plus a
+markdown body.
+
+```markdown
+---
+name: debugging
+description: Systematic root-cause debugging workflow.
+tags: [debug, traceback]
+recommended_packs: [execution]
+---
+
+# Debugging
+
+Reproduce, isolate, explain, then fix.
+```
+
+Two scopes are discovered:
+
+* **Global** — `skills/global/<skill-name>/SKILL.md` (four starters ship with
+  the repo: `python-development`, `debugging`, `git-workflow`, `code-review`).
+* **Project** — `<project_root>/.agent/skills/<skill-name>/SKILL.md`, resolved
+  through the `WorkspaceGuard`: a skill can never escape the workspace and a
+  secret-looking file is never read.
+
+`skills.search(query)` ranks by keyword and tag (deterministic), `skills.load(name)`
+pins the instructions into the system prompt for the rest of the session. Every
+activation is recorded in the `skill_activations` table.
+
+### 9.3 Context preview
+
+The prompt is assembled in four ordered sections, and only the first three are
+static for the lifetime of a session:
+
+```
+[Static Core System Prompt]
+[Pinned Session & Project Metadata]
+[Pinned Loaded Skills]          (sorted by name — the order never jitters)
+[Append-Only Conversation & Tool History]
+```
+
+`GET /api/sessions/{session_id}/context-preview` returns the exact assembled
+system prompt, the active tool schemas, the active packs, the loaded skills
+and a per-section token breakdown (`core_prompt`, `project_metadata`, `skills`,
+`tool_schemas`, `history`, `total`, `max_context`, `utilization_percent`).
+Everything is passed through the secret redactor first.
+
+The token counts are **estimates** (`chars / 3.8` plus a per-message framing
+overhead) — they are labelled `estimated_tokens` everywhere. When the history
+exceeds 75 % of the context window, the oldest tool bodies are replaced with
+`[trimmed: see artifact or re-read]`; the system prefix, the pinned skills
+and the most recent turns are never touched.
+
+The UI exposes the same data: the header shows the active packs and the skill
+count, the **Context** button opens the preview modal with the token bar, and
+the **Skills** item in the sidebar lists the skills and the packs.
+
+### 9.4 Benchmark harness
+
+`benchmarks/tasks.yaml` defines ten realistic tasks (symbol lookup, line
+ranges, single- and multi-block edits, module + test creation, environment
+detection, a failing test, pack discovery, skill loading and a long-context
+needle). Every task runs against a fresh copy of its fixture, and the result
+is graded by assertions and pytest — never by the model's own report.
+
+```powershell
+# Dry run: exercises the harness without llama-server.exe
+.\.venv\Scripts\python.exe scripts\benchmark_models.py --mock --output-dir data\benchmarks
+
+# Compare the KV-cache profiles
+.\.venv\Scripts\python.exe scripts\benchmark_models.py `
+  --profiles qwen35_9b_q8_64k,qwen35_9b_hybrid_86k,qwen35_9b_hybrid_96k `
+  --output-dir data\benchmarks
+```
+
+`qwen35_9b_q8_64k` runs `q8_0/q8_0` at 64K, the hybrid profiles run
+`q8_0/q4_0` at 86K and 96K. The harness reports the task pass rate, the
+invalid tool calls, the retries, the TTFT, the tokens/second, the peak VRAM
+(`pynvml`) and the estimated prompt tokens per profile, and writes
+`report.json` plus a readable `report.md` comparison table.
+
+---
+
+## 10. Phase 3 boundaries
 
 Deliberately **not** implemented yet — they belong to later phases:
-dynamic tool discovery, `SKILL.md` loading, MCP servers, Playwright, desktop
-UI automation, LangGraph and the Tauri Rust bindings. `AgentState` is the
-contract a future LangGraph graph will wrap, and `frontend/src/config/env.ts`
-centralises every URL so a Tauri sidecar can inject a dynamic port.
+MCP servers, Playwright, Windows desktop automation, LangGraph, background
+schedulers and the Tauri Rust bindings. `AgentState` is the contract a future
+LangGraph graph will wrap, and `frontend/src/config/env.ts` centralises every
+URL so a Tauri sidecar can inject a dynamic port.

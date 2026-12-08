@@ -247,3 +247,52 @@ def test_resolver_falls_back_to_a_usable_interpreter(tmp_path: Path) -> None:
     assert env.valid is True
     assert env.interpreter
     assert env.source in {"path", "py-launcher", "current"}
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "../outside",
+        "../outside.log",
+        "..\\outside.log",
+        "sub/cmd_1234",
+        "C:/Windows/win.ini",
+        "C:cmd_1234",
+    ],
+)
+def test_terminal_read_output_chunk_rejects_path_escape(tmp_path: Path, bad_id: str) -> None:
+    from backend.tools.context import build_context
+    from backend.tools.filesystem import ToolInputError
+    from backend.tools.terminal_tools import read_output_chunk as tool_read_chunk
+
+    root = tmp_path / "project"
+    root.mkdir()
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (tmp_path / "outside.log").write_text("SECRET_LOG\n", encoding="utf-8")
+
+    ctx = build_context(project_root=str(root), settings={"artifact_dir": str(artifacts)})
+    with pytest.raises(ToolInputError):
+        tool_read_chunk(bad_id, context=ctx)
+
+
+def test_run_tests_reports_passed_false_on_partial_failure(tmp_path: Path) -> None:
+    from backend.tools.context import build_context
+    from backend.tools.terminal_tools import run_tests
+
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "test_sample.py").write_text(
+        "def test_ok():\n    assert 1 == 1\n\ndef test_fail():\n    assert 1 == 2\n",
+        encoding="utf-8",
+    )
+    ctx = build_context(
+        project_root=str(root),
+        resolved_python=sys.executable,
+        settings={"artifact_dir": str(tmp_path / "artifacts")},
+    )
+    result = run_tests(target="test_sample.py", context=ctx)
+    assert result["exit_code"] != 0
+    assert result["summary"]["passed"] == 1
+    assert result["summary"]["failed"] == 1
+    assert result["passed"] is False

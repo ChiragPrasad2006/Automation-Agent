@@ -298,8 +298,16 @@ def _search_content_python(
     except re.error as exc:
         raise ToolInputError(f"Invalid regular expression: {exc}") from exc
 
+    candidates: Iterable[Path]
+    if target.is_file():
+        candidates = [target]
+    else:
+        candidates = guard.iter_files(start=target)
+
     matches: list[dict[str, Any]] = []
-    for candidate in guard.iter_files(start=target):
+    for candidate in candidates:
+        if guard.is_ignored(candidate):
+            continue
         if glob and not (
             fnmatch.fnmatch(candidate.name, glob)
             or fnmatch.fnmatch(_relative(guard, candidate), glob)
@@ -346,6 +354,8 @@ def search_content(
     target = guard.resolve(path)
     if not target.exists():
         raise ToolInputError(f"Path not found: {path}")
+    if target.is_file():
+        guard.ensure_not_secret(target, action="search")
 
     engine = "python"
     matches: list[dict[str, Any]] = []
@@ -374,6 +384,9 @@ def search_content(
                 timeout=60,
                 check=False,
             )
+            if completed.returncode == 2:
+                detail = (completed.stderr or "").strip() or "Invalid regular expression"
+                raise ToolInputError(f"Invalid regular expression: {detail}")
             for line in completed.stdout.splitlines():
                 if not line.strip():
                     continue
@@ -409,11 +422,10 @@ def search_content(
             engine = "python"
             matches = []
 
-    if engine == "python" or not matches:
-        if engine == "python":
-            matches, complete = _search_content_python(
-                guard, target, pattern, glob, max_results, case_sensitive
-            )
+    if engine == "python":
+        matches, complete = _search_content_python(
+            guard, target, pattern, glob, max_results, case_sensitive
+        )
 
     return {
         "pattern": pattern,

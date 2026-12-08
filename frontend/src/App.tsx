@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react'
 import { ApprovalCard } from './components/ApprovalCard'
 import { ChatTimeline } from './components/ChatTimeline'
+import { ContextPreviewModal } from './components/ContextPreviewModal'
 import { HeaderBar } from './components/HeaderBar'
 import { ModelPanel } from './components/ModelPanel'
 import { Sidebar } from './components/Sidebar'
+import { SkillsPanel } from './components/SkillsPanel'
 import { useAgentStore } from './stores/agentStore'
 
 export default function App(): JSX.Element {
@@ -70,10 +72,13 @@ export default function App(): JSX.Element {
               </div>
               <ModelPanel />
             </>
+          ) : view === 'skills' ? (
+            <SkillsPanel />
           ) : (
             <ModelPanel />
           )}
         </div>
+        <ContextPreviewModal />
         {error && <div className="global-error">{error}</div>}
       </div>
     </div>
