@@ -260,12 +260,17 @@ Every path the agent touches is canonicalised with `Path.resolve()` and checked
 with `os.path.commonpath()` against the registered project root:
 
 * `..` traversal, UNC paths and absolute paths outside the root are rejected;
+* percent-encoded traversal (`%2e%2e`, `%2f`) is rejected outright, so a
+  future URL-decoding layer cannot turn a literal name into an escape;
 * symlinks that point outside the workspace are rejected;
 * secret-looking files are never read, edited, searched **or listed** — `.env`,
   `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `credentials.json`, `*secret*` — unless
   the file is listed in the project's `secret_allowlist`. Note that these
   patterns are *not* dotfiles, so secret files are filtered by an explicit rule
   rather than by the hidden-file rule;
+* an NTFS alternate data stream of a secret file (`server.pem:backup`) is
+  treated as the secret it belongs to, so it cannot be used to smuggle one
+  past the blocklist;
 * `.gitignore` **and** an optional `.aiignore` are honoured — by the search
   tools as well, including when ripgrep is used as the search engine.
 

@@ -17,7 +17,8 @@ no desktop UI automation, no LangGraph, no Tauri Rust bindings.
 - [x] 2.1 `backend/security/workspace.py` — `Path.resolve()` + `os.path.commonpath()`
       containment, `..`/UNC rejection, symlink-escape rejection
 - [x] 2.2 Secret file blocking (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`,
-      `credentials.json`, `*secret*`) with an explicit allowlist escape hatch
+      `credentials.json`, `*secret*`) with an explicit allowlist escape hatch;
+      NTFS alternate data streams of a secret are blocked as well
 - [x] 2.3 `.gitignore` + `.aiignore` filtering (also applied to the ripgrep path)
 - [x] 2.3b Secret files excluded from search results, file search and directory
       listings — the secret patterns are not dotfiles, so they are not covered
@@ -70,6 +71,9 @@ no desktop UI automation, no LangGraph, no Tauri Rust bindings.
 - [x] 7.3 `tests/test_python_and_command_runner.py`
 - [x] 7.4 `tests/test_git_checkpoints.py`
 - [x] 7.5 `tests/test_phase2_e2e.py`
+- [x] 7.6 `tests/test_security_invariants.py` — every rule enumerated over its
+      non-default variants (secret patterns, path escapes, ignore rules, env
+      scrubbing, permission tiers)
 
 ## 8. Docs, hygiene and delivery
 - [x] 8.1 `README.md` — Phase 2 usage notes (workspaces, `.aiignore`, tiers, rollback)
@@ -81,7 +85,7 @@ no desktop UI automation, no LangGraph, no Tauri Rust bindings.
 
 | Check | Command | Result |
 | ----- | ------- | ------ |
-| Backend test suite | `.venv\Scripts\python.exe -m pytest tests/ -q` | **152 passed** (47 Phase 1 + 105 Phase 2), stable over repeated runs |
+| Backend test suite | `.venv\Scripts\python.exe -m pytest tests/ -q` | **280 passed** (47 Phase 1 + 233 Phase 2), stable over repeated runs |
 | Lint (pyflakes rules) | `uvx ruff check backend/ tests/ scripts/ --select F,E9` | **clean** |
 | Frontend types | `cd frontend && npx tsc --noEmit` | **clean** |
 | Frontend build | `cd frontend && npm run build` | **built in 873ms** |

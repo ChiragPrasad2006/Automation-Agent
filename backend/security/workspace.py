@@ -98,8 +98,15 @@ class IgnoreRules:
                 pattern = pattern[:-1]
             if not pattern:
                 continue
+            # A leading "/" anchors the rule to the ignore file's directory;
+            # any other embedded "/" anchors it too.
+            anchored = pattern.startswith("/") or "/" in pattern
+            if pattern.startswith("/"):
+                pattern = pattern.lstrip("/")
+                if not pattern:
+                    continue
             rules.patterns.append((negated, pattern))
-            rules.anchored.append((negated, "/" in pattern))
+            rules.anchored.append((negated, anchored))
         return rules
 
     def matches(self, relative_path: str, *, is_dir: bool = False) -> bool:
@@ -192,6 +199,12 @@ class WorkspaceGuard:
 
         if raw.startswith("\\\\") or raw.startswith("//"):
             raise WorkspaceError(f"UNC paths are not allowed: {raw!r}")
+        # Percent-encoded traversal is not decoded anywhere in this stack, but
+        # rejecting it keeps a future URL-decoding layer from turning a literal
+        # name into an escape.
+        lowered = raw.lower()
+        if "%2e" in lowered or "%2f" in lowered or "%5c" in lowered:
+            raise WorkspaceError(f"Encoded path separators are not allowed: {raw!r}")
         if re.match(r"^[A-Za-z]:", raw):
             # Absolute Windows path: only allowed when inside the root.
             candidate = Path(raw)
@@ -244,12 +257,22 @@ class WorkspaceGuard:
         """Return ``True`` when the file looks like a secret."""
         candidate = Path(path)
         name = candidate.name.lower()
+        # An NTFS alternate data stream ("server.pem:backup") is a stream *of*
+        # the base file, so the secret rules must be matched against the base
+        # name as well — otherwise the stream would bypass the blocklist.
+        base_name = name.split(":", 1)[0] if ":" in name else name
         for allowed in self.secret_allowlist:
             if fnmatch.fnmatch(name, allowed.lower()):
                 return False
+            if base_name != name and fnmatch.fnmatch(base_name, allowed.lower()):
+                return False
             if fnmatch.fnmatch(self.relative(candidate).lower(), allowed.lower()):
                 return False
-        return any(fnmatch.fnmatch(name, pattern.lower()) for pattern in SECRET_FILE_PATTERNS)
+        patterns = [pattern.lower() for pattern in SECRET_FILE_PATTERNS]
+        return any(
+            fnmatch.fnmatch(name, pattern) or fnmatch.fnmatch(base_name, pattern)
+            for pattern in patterns
+        )
 
     def ensure_not_secret(self, path: Path | str, *, action: str = "access") -> None:
         if self.is_secret(path):
