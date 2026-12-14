@@ -27,11 +27,17 @@ from backend.core.state import (
 from backend.providers.base import ChatRequest, DeltaType, ToolSchema
 from backend.providers.gateway import ModelGateway
 from backend.providers.privacy import SecretRedactor
+from backend.providers.resource_scheduler import (
+    BACKGROUND_PRIORITIES,
+    Priority,
+    ResourceDeferred,
+)
 from backend.security.policy import (
     TIER_EXECUTE,
     TIER_MODIFY,
     TIER_SENSITIVE,
     PermissionManager,
+    PermissionPolicy,
 )
 from backend.skills.manager import SkillManager, get_skill_manager
 from backend.storage.repository import Repository
@@ -75,6 +81,8 @@ class Orchestrator:
         skill_manager: SkillManager | None = None,
         dynamic_discovery_enabled: bool = True,
         redactor: SecretRedactor | None = None,
+        resource_scheduler: Any = None,
+        automation_scheduler: Any = None,
     ) -> None:
         self.gateway = gateway
         self.registry = registry
@@ -88,6 +96,11 @@ class Orchestrator:
         self.skill_manager = skill_manager or get_skill_manager()
         self.dynamic_discovery_enabled = dynamic_discovery_enabled
         self.redactor = redactor or SecretRedactor()
+        # Phase 6 — the priority resource scheduler.  Interactive runs use
+        # P1; a background automation run uses P3.
+        self.resource_scheduler = resource_scheduler
+        # Phase 6 — the automation scheduler (exposed to the automation tools).
+        self.automation_scheduler = automation_scheduler
         self._tasks: dict[str, asyncio.Task[AgentState]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         # Static, per-session data that is pinned into the system prompt.
@@ -96,6 +109,13 @@ class Orchestrator:
         self._pinned_skills: dict[str, list[dict[str, str]]] = {}
         # Runs that already got their automatic shadow checkpoint.
         self._checkpointed_runs: set[str] = set()
+        # Phase 6 — per-session overrides used by the automation worker:
+        # a stricter permission policy and an alternate project root (the
+        # git worktree the background job runs inside).
+        self._session_policies: dict[str, PermissionPolicy] = {}
+        self._session_roots: dict[str, str] = {}
+        # The priority of every in-flight run (default: interactive).
+        self._run_priorities: dict[str, Priority] = {}
 
 
     def _lock_for(self, run_id: str) -> asyncio.Lock:
@@ -133,6 +153,26 @@ class Orchestrator:
             await self.event_sink(state, event_type, payload or {})
 
     # ------------------------------------------------------------------ context
+    def set_session_policy(
+        self, session_id: str, policy: PermissionPolicy | None
+    ) -> None:
+        """Override the permission policy of a session.
+
+        The automation worker uses this to apply a job's least-privilege
+        permissions instead of the project defaults.
+        """
+        if policy is None:
+            self._session_policies.pop(session_id, None)
+        else:
+            self._session_policies[session_id] = policy
+
+    def set_session_root(self, session_id: str, root: str) -> None:
+        """Override the project root of a session (a git worktree)."""
+        if root:
+            self._session_roots[session_id] = str(root)
+        else:
+            self._session_roots.pop(session_id, None)
+
     async def build_execution_context(self, state: AgentState) -> ExecutionContext:
         """Build the :class:`ExecutionContext` for a run.
 
@@ -142,22 +182,40 @@ class Orchestrator:
         """
         session = await self.repository.get_session(state.session_id)
         project_id = (session or {}).get("project_id") or ""
-        if not project_id:
-            return build_context(session_id=state.session_id, run_id=state.run_id)
-
-        project = await self.repository.get_project(project_id)
+        project = await self.repository.get_project(project_id) if project_id else None
         if not project:
-            return build_context(session_id=state.session_id, run_id=state.run_id)
+            # Even without a bound project, background sessions carry per-session
+            # policies, worktree roots, and access to the automation scheduler.
+            policy = self._session_policies.get(
+                state.session_id, self.permission_manager.resolve()
+            )
+            project_root = self._session_roots.get(state.session_id, "")
+            return build_context(
+                project_root=project_root,
+                session_id=state.session_id,
+                run_id=state.run_id,
+                policy=policy,
+                enabled_packs=list(state.enabled_packs),
+                loaded_skills=list(state.loaded_skills),
+                automation_scheduler=self.automation_scheduler,
+            )
 
         settings = dict(project.get("settings") or {})
         overrides = dict(project.get("permissions") or {})
         policy = PermissionManager(project_overrides=overrides).resolve()
+        # Phase 6 — a background session may carry a stricter policy.
+        policy = self._session_policies.get(state.session_id, policy)
         resolved_python = str(settings.get("python_interpreter") or "")
 
         summary = self._pin_project_summary(state.session_id, project)
 
+        # Phase 6 — a background session runs inside a git worktree.
+        project_root = self._session_roots.get(state.session_id) or str(
+            project.get("root") or ""
+        )
+
         return build_context(
-            project_root=str(project.get("root") or ""),
+            project_root=project_root,
             project_id=project_id,
             session_id=state.session_id,
             run_id=state.run_id,
@@ -171,6 +229,7 @@ class Orchestrator:
             },
             enabled_packs=list(state.enabled_packs),
             loaded_skills=list(state.loaded_skills),
+            automation_scheduler=self.automation_scheduler,
         )
 
     def _pin_project_summary(
@@ -338,6 +397,7 @@ class Orchestrator:
         user_message: str,
         profile_id: str = "",
         run_id: str | None = None,
+        priority: Priority | int = Priority.P1_INTERACTIVE,
     ) -> AgentState:
         """Persist the user message, create the state and run the loop."""
         profile = profile_id or self.default_profile_id
@@ -369,6 +429,8 @@ class Orchestrator:
         )
         if run_id:
             state.run_id = run_id
+        # Phase 6 — the priority of this run (P1 interactive, P3 background).
+        self._run_priorities[state.run_id] = Priority(int(priority))
         await self.repository.add_message(
             session_id=session_id, role="user", content=user_message, run_id=state.run_id
         )
@@ -408,6 +470,10 @@ class Orchestrator:
                     state, EventType.STEP_STARTED, {"step": state.step, "max_steps": state.max_steps}
                 )
                 await self.repository.save_agent_state(state)
+
+                # Phase 6 — a background run yields the GPU when an
+                # interactive request is waiting for it.
+                await self._yield_to_interactive(state)
 
                 context = await self.build_execution_context(state)
                 content, tool_calls = await self._call_model(state, context)
@@ -458,6 +524,12 @@ class Orchestrator:
             await self.repository.save_agent_state(state)
             await self.emit(state, EventType.RUN_COMPLETED, {"status": state.status.value})
             return state
+        except ResourceDeferred as exc:
+            state.status = RunStatus.CANCELLED
+            state.error = exc.reason
+            state.touch()
+            await self.repository.save_agent_state(state)
+            raise
         except asyncio.CancelledError:
             state.status = RunStatus.CANCELLED
             state.touch()
@@ -476,6 +548,24 @@ class Orchestrator:
             return state
 
     # --------------------------------------------------------------- model call
+    async def _yield_to_interactive(self, state: AgentState) -> None:
+        """Let an interactive request take the GPU before the next step.
+
+        A background run (``P3``/``P4``) pauses briefly whenever an
+        interactive request is queued — the cooperative yield that keeps a
+        live chat responsive while a scheduled job is running.
+        """
+        scheduler = self.resource_scheduler
+        if scheduler is None:
+            return
+        priority = self._run_priorities.get(state.run_id, Priority.P1_INTERACTIVE)
+        if priority in (Priority.P1_INTERACTIVE, Priority.P2_ACTIVE_APPROVED):
+            return
+        checker = getattr(scheduler, "has_interactive_waiters", None)
+        if checker is None or not checker():
+            return
+        await asyncio.sleep(0.05)
+
     async def _call_model(
         self,
         state: AgentState,
@@ -498,7 +588,10 @@ class Orchestrator:
 
         text_parts: list[str] = []
         tool_calls: list[ToolCall] = []
-        async for delta in self.gateway.stream_chat(state.profile_id, request):
+        priority = self._run_priorities.get(state.run_id, Priority.P1_INTERACTIVE)
+        async for delta in self.gateway.stream_chat(
+            state.profile_id, request, priority=priority
+        ):
             if delta.type is DeltaType.TEXT:
                 text_parts.append(delta.text)
                 await self.emit(state, EventType.TOKEN_DELTA, {"text": delta.text})
@@ -916,6 +1009,9 @@ class Orchestrator:
             state.pending_approval = None
             state.status = RunStatus.RUNNING
             state.touch()
+            current_priority = self._run_priorities.get(run_id, Priority.P1_INTERACTIVE)
+            if current_priority not in BACKGROUND_PRIORITIES:
+                self._run_priorities[run_id] = Priority.P2_ACTIVE_APPROVED
             await self.repository.save_agent_state(state)
             await self.emit(state, EventType.RUN_RESUMED, {"decision": "approve"})
 
@@ -940,6 +1036,9 @@ class Orchestrator:
             state.pending_approval = None
             state.status = RunStatus.RUNNING
             state.touch()
+            current_priority = self._run_priorities.get(run_id, Priority.P1_INTERACTIVE)
+            if current_priority not in BACKGROUND_PRIORITIES:
+                self._run_priorities[run_id] = Priority.P2_ACTIVE_APPROVED
             await self.repository.save_agent_state(state)
             await self.emit(state, EventType.RUN_RESUMED, {"decision": "reject"})
 

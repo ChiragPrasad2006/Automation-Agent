@@ -15,7 +15,6 @@ from typing import Any
 
 from backend.security.policy import PermissionPolicy, PermissionManager
 
-
 @dataclass
 class ExecutionContext:
     """Everything a Phase 2 tool needs to know about its environment."""
@@ -35,6 +34,9 @@ class ExecutionContext:
     # so the context stays JSON-serialisable.
     enabled_packs: list[str] = field(default_factory=list)
     loaded_skills: list[str] = field(default_factory=list)
+    # Phase 6 — the automation scheduler of the running backend.  It is a
+    # live object (never persisted), so it is excluded from ``to_dict``.
+    automation_scheduler: Any = field(default=None, repr=False)
 
     @property
     def root_path(self) -> Path:
@@ -76,6 +78,7 @@ def build_context(
     env_overrides: dict[str, str] | None = None,
     enabled_packs: list[str] | None = None,
     loaded_skills: list[str] | None = None,
+    automation_scheduler: Any = None,
 ) -> ExecutionContext:
     """Create an :class:`ExecutionContext` with sane defaults."""
     return ExecutionContext(
@@ -91,6 +94,7 @@ def build_context(
         env_overrides=dict(env_overrides or {}),
         enabled_packs=list(enabled_packs or []),
         loaded_skills=list(loaded_skills or []),
+        automation_scheduler=automation_scheduler,
     )
 
 

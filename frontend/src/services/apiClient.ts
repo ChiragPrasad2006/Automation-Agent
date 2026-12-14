@@ -2,6 +2,12 @@
 
 import { apiUrl } from '../config/env'
 import type {
+  AutomationArtifact,
+  AutomationJob,
+  AutomationJobCreatePayload,
+  AutomationNotification,
+  AutomationRun,
+  AutomationSchedulerStatus,
   CapabilityPack,
   Checkpoint,
   ChatMessage,
@@ -280,4 +286,89 @@ export const apiClient = {
 
   resetDesktopKillSwitch: () =>
     request<DesktopStatus>('/api/desktop/reset-kill-switch', { method: 'POST' }),
+
+  /* --------------------------------------------------------- Phase 6 */
+
+  listAutomationJobs: () =>
+    request<{ jobs: AutomationJob[]; count: number }>('/api/automations/jobs'),
+
+  createAutomationJob: (payload: AutomationJobCreatePayload) =>
+    request<AutomationJob>('/api/automations/jobs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getAutomationJob: (jobId: string) =>
+    request<{ job: AutomationJob; runs: AutomationRun[] }>(
+      `/api/automations/jobs/${encodeURIComponent(jobId)}`,
+    ),
+
+  updateAutomationJob: (
+    jobId: string,
+    payload: Partial<AutomationJobCreatePayload>,
+  ) =>
+    request<AutomationJob>(`/api/automations/jobs/${encodeURIComponent(jobId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteAutomationJob: (jobId: string) =>
+    request<{ deleted: boolean; job_id: string }>(
+      `/api/automations/jobs/${encodeURIComponent(jobId)}`,
+      { method: 'DELETE' },
+    ),
+
+  pauseAutomationJob: (jobId: string) =>
+    request<AutomationJob>(`/api/automations/jobs/${encodeURIComponent(jobId)}/pause`, {
+      method: 'POST',
+    }),
+
+  resumeAutomationJob: (jobId: string) =>
+    request<AutomationJob>(`/api/automations/jobs/${encodeURIComponent(jobId)}/resume`, {
+      method: 'POST',
+    }),
+
+  runAutomationJobNow: (jobId: string) =>
+    request<AutomationRun>(`/api/automations/jobs/${encodeURIComponent(jobId)}/run-now`, {
+      method: 'POST',
+    }),
+
+  listAutomationRuns: (jobId: string) =>
+    request<{ job_id: string; runs: AutomationRun[]; count: number }>(
+      `/api/automations/jobs/${encodeURIComponent(jobId)}/runs`,
+    ),
+
+  cancelAutomationRun: (runId: string) =>
+    request<{ cancelled: boolean; run: AutomationRun }>(
+      `/api/automations/runs/${encodeURIComponent(runId)}/cancel`,
+      { method: 'POST' },
+    ),
+
+  getAutomationArtifacts: (runId: string) =>
+    request<{
+      run_id: string
+      artifact_path: string
+      artifact: AutomationArtifact | null
+      summary: string
+      diff: string
+      error: string
+    }>(`/api/automations/runs/${encodeURIComponent(runId)}/artifacts`),
+
+  listAutomationNotifications: (unreadOnly = false) =>
+    request<{
+      notifications: AutomationNotification[]
+      count: number
+      unread_count: number
+    }>(
+      `/api/automations/notifications${unreadOnly ? '?unread_only=true' : ''}`,
+    ),
+
+  acknowledgeAutomationNotification: (notificationId: string) =>
+    request<{ acknowledged: boolean; notification: AutomationNotification }>(
+      `/api/automations/notifications/${encodeURIComponent(notificationId)}/ack`,
+      { method: 'POST' },
+    ),
+
+  getAutomationSchedulerStatus: () =>
+    request<AutomationSchedulerStatus>('/api/automations/scheduler/status'),
 }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from fastapi import HTTPException, Request
 
+from backend.automation.scheduler import AutomationScheduler
 from backend.config import Settings
 from backend.core.events import EventBus
 from backend.core.orchestrator import Orchestrator
@@ -79,3 +80,13 @@ def get_desktop_manager(request: Request) -> DesktopControllerManager:
             status_code=503, detail="The desktop controller subsystem is not initialised"
         )
     return manager
+
+
+def get_automation_scheduler(request: Request) -> AutomationScheduler:
+    """The automation scheduler of the running backend."""
+    scheduler = getattr(request.app.state, "automation_scheduler", None)
+    if scheduler is None:
+        raise HTTPException(
+            status_code=503, detail="The automation subsystem is not initialised"
+        )
+    return scheduler

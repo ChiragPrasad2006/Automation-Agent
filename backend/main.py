@@ -17,9 +17,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from backend.api.routes import health, models, projects, runs, sessions
 from backend.api.routes import context as context_routes
 from backend.api.routes import desktop as desktop_routes
+from backend.api.routes import automations as automations_routes
 from backend.api.routes import mcp as mcp_routes
 from backend.api.routes import skills as skills_routes
 from backend.api.ws import router as ws_router
+from backend.automation.scheduler import AutomationScheduler
+from backend.automation.worker import AutomationWorker
 from backend.config import Settings, get_profiles, get_settings, load_profiles
 from backend.core.events import EventBus
 from backend.core.orchestrator import Orchestrator
@@ -28,13 +31,16 @@ from backend.mcp.manager import McpManager
 from backend.providers.gateway import ModelGateway, ProviderRouter, VramTelemetry
 from backend.providers.llama_manager import LlamaServerManager
 from backend.providers.privacy import SecretRedactor
+from backend.providers.resource_scheduler import ResourceScheduler, build_free_vram_probe
 from backend.security.policy import PermissionManager
 from backend.skills.manager import get_skill_manager
 from backend.storage.db import init_db
 from backend.storage.repository import Repository
+from backend.tools.automation_tools import register_automation_tools
 from backend.tools.builtin_phase1 import register_builtin_tools
 from backend.tools.desktop_tools import register_desktop_tools
 from backend.tools.discovery import register_discovery_tools
+from backend.tools.packs import register_automation_pack
 from backend.tools.phase2 import register_phase2_tools
 from backend.tools.registry import ToolRegistry
 
@@ -62,11 +68,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         vram = VramTelemetry()
         redactor = SecretRedactor()
         router = ProviderRouter(profiles, llama_manager, redactor)
+        # Phase 6 — the priority resource scheduler.  Local inference takes
+        # a GPU slot, background jobs wait behind interactive requests and
+        # the VRAM guard defers them when the card is short on memory.
+        resource_scheduler = ResourceScheduler(
+            vram_threshold_mb=resolved.background_vram_threshold_mb,
+            free_vram_probe=build_free_vram_probe(vram),
+        )
         gateway = ModelGateway(
             profiles,
             router,
             breaker_threshold=resolved.circuit_breaker_threshold,
             breaker_cooldown=resolved.circuit_breaker_cooldown,
+            resource_scheduler=resource_scheduler,
         )
 
         registry = ToolRegistry()
@@ -111,8 +125,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             permission_manager=PermissionManager(),
             skill_manager=skill_manager,
             redactor=redactor,
+            resource_scheduler=resource_scheduler,
         )
         desktop_manager.attach_orchestrator(orchestrator)
+
+        # Phase 6 — the persistent automation subsystem.  The scheduler is
+        # hydrated from SQLite on boot, so a restart never loses a job.
+        automation_worker = AutomationWorker(
+            orchestrator=orchestrator,
+            repository=repository,
+            artifact_dir=db_path.parent / "artifacts",
+        )
+        automation_scheduler = AutomationScheduler(
+            repository=repository,
+            worker=automation_worker,
+            event_bus=event_bus,
+        )
+        orchestrator.automation_scheduler = automation_scheduler
+        register_automation_pack(available=True)
+        register_automation_tools(registry)
 
         app.state.settings = resolved
         app.state.profiles = profiles
@@ -128,10 +159,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.redactor = redactor
         app.state.mcp_manager = mcp_manager
         app.state.desktop_manager = desktop_manager
+        app.state.resource_scheduler = resource_scheduler
+        app.state.automation_scheduler = automation_scheduler
+        app.state.automation_worker = automation_worker
 
         telemetry_task = asyncio.create_task(_vram_loop(app, event_bus))
         app.state.telemetry_task = telemetry_task
         logger.info("Phase 1 backend ready on http://%s:%s", resolved.host, resolved.port)
+
+        # Phase 6 — start the persistent scheduler (it hydrates the jobs
+        # from SQLite, so a restart never loses an automation).
+        try:
+            await automation_scheduler.start()
+        except Exception as exc:  # noqa: BLE001 - automation must never block startup
+            logger.warning("Could not start the automation scheduler: %s", exc)
 
         # Phase 4 — connect the enabled MCP servers.  A server that cannot
         # be reached only ends up in the 'error' state; it never prevents
@@ -161,6 +202,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # Phase 4 — terminate every MCP child process before the
             # backend exits, so no orphan Node/Python process survives.
             await mcp_manager.shutdown_all()
+            # Phase 6 — stop the automation scheduler (and its watchers)
+            # before the backend exits.
+            try:
+                await automation_scheduler.shutdown()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Could not stop the automation scheduler: %s", exc)
             await llama_manager.stop()
             await gateway.close()
             logger.info("Backend shutdown complete; llama-server stopped")
@@ -194,6 +241,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(context_routes.router)
     app.include_router(mcp_routes.router)
     app.include_router(desktop_routes.router)
+    app.include_router(automations_routes.router)
     app.include_router(ws_router)
     return app
 

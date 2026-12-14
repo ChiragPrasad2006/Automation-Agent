@@ -101,6 +101,15 @@ DEFAULT_TOOL_TIERS: dict[str, int] = {
     "desktop.move_mouse": TIER_EXECUTE,
     "desktop.scroll_mouse": TIER_EXECUTE,
     "desktop.drag_mouse": TIER_EXECUTE,
+    # Phase 6 — automation (Tier 0 inspect, Tier 2 mutate — always approval-bound)
+    "automation.list_jobs": TIER_READ,
+    "automation.get_job_status": TIER_READ,
+    "automation.get_execution_history": TIER_READ,
+    "automation.get_artifacts": TIER_READ,
+    "automation.create_job": TIER_EXECUTE,
+    "automation.pause_job": TIER_EXECUTE,
+    "automation.resume_job": TIER_EXECUTE,
+    "automation.cancel_job": TIER_EXECUTE,
 }
 
 # Phase 1 tools keep their original behaviour.
@@ -124,6 +133,9 @@ MCP_TOOL_PREFIX = "mcp."
 
 #: The prefix of every desktop control tool (``desktop.<tool>``).
 DESKTOP_TOOL_PREFIX = "desktop."
+
+#: The prefix of every automation tool (``automation.<tool>``).
+AUTOMATION_TOOL_PREFIX = "automation."
 
 
 class McpTierRegistry:
@@ -191,6 +203,10 @@ class PermissionPolicy:
             return TIER_EXECUTE
         if name.startswith(DESKTOP_TOOL_PREFIX):
             # Any unknown desktop tool defaults to Execute approval, never Tier 0.
+            return TIER_EXECUTE
+        if name.startswith(AUTOMATION_TOOL_PREFIX):
+            # An unknown automation tool defaults to Execute approval too —
+            # a background job must never auto-approve an unknown action.
             return TIER_EXECUTE
         return TIER_READ
 

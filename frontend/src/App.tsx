@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { ApprovalCard } from './components/ApprovalCard'
+import { AutomationsPanel } from './components/AutomationsPanel'
 import { ChatTimeline } from './components/ChatTimeline'
 import { ContextPreviewModal } from './components/ContextPreviewModal'
 import { HeaderBar } from './components/HeaderBar'
@@ -77,6 +78,8 @@ export default function App(): JSX.Element {
             <SkillsPanel />
           ) : view === 'mcp' ? (
             <McpPanel />
+          ) : view === 'automations' ? (
+            <AutomationsPanel />
           ) : (
             <ModelPanel />
           )}

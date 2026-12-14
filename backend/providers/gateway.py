@@ -13,6 +13,7 @@ from backend.providers.gemini import GeminiProvider
 from backend.providers.llama_manager import LlamaServerManager
 from backend.providers.openai_compat import OpenAICompatProvider
 from backend.providers.privacy import SecretRedactor
+from backend.providers.resource_scheduler import Priority, ResourceDeferred
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +112,7 @@ class ModelGateway:
         router: ProviderRouter,
         breaker_threshold: int = 3,
         breaker_cooldown: float = 60.0,
+        resource_scheduler: Any = None,
     ) -> None:
         self.profiles = profiles
         self.router = router
@@ -118,6 +120,9 @@ class ModelGateway:
         self.breakers: dict[str, CircuitBreaker] = {}
         self.breaker_threshold = breaker_threshold
         self.breaker_cooldown = breaker_cooldown
+        # Phase 6 — the priority resource scheduler.  Local inference takes
+        # a GPU slot; cloud providers bypass the local lock.
+        self.resource_scheduler = resource_scheduler
 
     def breaker_for(self, profile_id: str) -> CircuitBreaker:
         breaker = self.breakers.get(profile_id)
@@ -146,11 +151,20 @@ class ModelGateway:
         return prepared
 
     async def stream_chat(
-        self, profile_id: str, request: ChatRequest
+        self,
+        profile_id: str,
+        request: ChatRequest,
+        priority: Priority | int = Priority.P1_INTERACTIVE,
     ) -> AsyncIterator[ProviderDelta]:
-        """Stream from the primary profile, falling back on failure."""
+        """Stream from the primary profile, falling back on failure.
+
+        Phase 6: a local profile acquires a slot from the resource
+        scheduler first, so a background job cannot starve an interactive
+        session of VRAM.
+        """
         chain = self.fallback_chain(profile_id)
         last_error: Exception | None = None
+        deferred_error: ResourceDeferred | None = None
         for candidate in chain:
             profile = self.profiles.get(candidate)
             if profile is None:
@@ -163,13 +177,22 @@ class ModelGateway:
             provider = self.router.provider_for(profile)
             prepared = self.prepare_request(profile, request)
             emitted = False
+            slot = None
             try:
+                if self.resource_scheduler is not None:
+                    slot = await self.resource_scheduler.acquire(
+                        priority, candidate, profile.is_local
+                    )
                 async for delta in provider.stream_chat(prepared):
                     if delta.type.value in {"text", "tool_call"}:
                         emitted = True
                     yield delta
                 breaker.record_success()
                 return
+            except ResourceDeferred as exc:
+                # A VRAM deferral is not a provider fault — never trip the circuit breaker.
+                deferred_error = exc
+                logger.info("Profile %s deferred by resource scheduler: %s", candidate, exc)
             except Exception as exc:  # noqa: BLE001 - router must survive provider faults
                 breaker.record_failure()
                 last_error = exc
@@ -178,6 +201,11 @@ class ModelGateway:
                     raise RuntimeError(
                         f"Provider '{candidate}' failed mid-stream: {exc}"
                     ) from exc
+            finally:
+                if slot is not None and self.resource_scheduler is not None:
+                    await self.resource_scheduler.release(slot)
+        if deferred_error is not None and last_error is None:
+            raise deferred_error
         raise RuntimeError(f"All providers failed for '{profile_id}': {last_error}")
 
     async def close(self) -> None:

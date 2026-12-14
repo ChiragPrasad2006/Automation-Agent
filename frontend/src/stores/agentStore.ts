@@ -6,6 +6,12 @@ import { WsClient, type WsStatus } from '../services/wsClient'
 import type {
   AgentEvent,
   ApprovalPreview,
+  AutomationArtifact,
+  AutomationJob,
+  AutomationJobCreatePayload,
+  AutomationNotification,
+  AutomationRun,
+  AutomationSchedulerStatus,
   CapabilityPack,
   ChatMessage,
   Checkpoint,
@@ -39,7 +45,7 @@ interface PendingApproval {
   mcpToolName?: string | null
 }
 
-export type AppView = 'chat' | 'models' | 'skills' | 'mcp'
+export type AppView = 'chat' | 'models' | 'skills' | 'mcp' | 'automations'
 
 interface AgentState {
   view: AppView
@@ -87,6 +93,15 @@ interface AgentState {
   desktopStatus: DesktopStatus
   desktopBusy: boolean
 
+  // Phase 6 — the background automation subsystem
+  automationJobs: AutomationJob[]
+  automationRuns: Record<string, AutomationRun[]>
+  automationNotifications: AutomationNotification[]
+  automationUnreadCount: number
+  automationSchedulerStatus: AutomationSchedulerStatus | null
+  automationArtifacts: Record<string, AutomationArtifact | null>
+  automationBusy: boolean
+
   bootstrap: () => Promise<void>
   selectSession: (sessionId: string) => Promise<void>
   newSession: () => Promise<void>
@@ -124,6 +139,17 @@ interface AgentState {
   toggleDesktop: () => Promise<void>
   emergencyStopDesktop: () => Promise<void>
   resetDesktopKillSwitch: () => Promise<void>
+
+  refreshAutomations: () => Promise<void>
+  createAutomationJob: (payload: AutomationJobCreatePayload) => Promise<boolean>
+  pauseAutomationJob: (jobId: string) => Promise<void>
+  resumeAutomationJob: (jobId: string) => Promise<void>
+  deleteAutomationJob: (jobId: string) => Promise<void>
+  runAutomationJobNow: (jobId: string) => Promise<void>
+  cancelAutomationRun: (runId: string) => Promise<void>
+  refreshAutomationRuns: (jobId: string) => Promise<void>
+  loadAutomationArtifacts: (runId: string) => Promise<void>
+  acknowledgeAutomationNotification: (notificationId: string) => Promise<void>
 }
 
 let wsClient: WsClient | null = null
@@ -328,6 +354,14 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   },
   desktopBusy: false,
 
+  automationJobs: [],
+  automationRuns: {},
+  automationNotifications: [],
+  automationUnreadCount: 0,
+  automationSchedulerStatus: null,
+  automationArtifacts: {},
+  automationBusy: false,
+
   bootstrap: async () => {
     if (bootstrapPromise) return bootstrapPromise
     bootstrapPromise = (async () => {
@@ -354,6 +388,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       void health
       await get().refreshVram()
       void get().refreshDesktopStatus()
+      void get().refreshAutomations()
       if (vramTimer === null) {
         vramTimer = window.setInterval(() => void get().refreshVram(), 5000)
       }
@@ -893,6 +928,164 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       set({ desktopBusy: false })
     }
   },
+
+  // ------------------------------------------------------- Phase 6 Automations
+  refreshAutomations: async () => {
+    set({ automationBusy: true, error: null })
+    try {
+      const [jobs, notifications, status] = await Promise.all([
+        apiClient.listAutomationJobs(),
+        apiClient.listAutomationNotifications(),
+        apiClient.getAutomationSchedulerStatus(),
+      ])
+      set({
+        automationJobs: jobs.jobs,
+        automationNotifications: notifications.notifications,
+        automationUnreadCount: notifications.unread_count,
+        automationSchedulerStatus: status,
+      })
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ automationBusy: false })
+    }
+  },
+
+  createAutomationJob: async (payload: AutomationJobCreatePayload) => {
+    set({ automationBusy: true, error: null })
+    try {
+      await apiClient.createAutomationJob(payload)
+      await get().refreshAutomations()
+      return true
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+      return false
+    } finally {
+      set({ automationBusy: false })
+    }
+  },
+
+  pauseAutomationJob: async (jobId: string) => {
+    set({ automationBusy: true, error: null })
+    try {
+      const job = await apiClient.pauseAutomationJob(jobId)
+      set((state) => ({
+        automationJobs: state.automationJobs.map((item) =>
+          item.id === job.id ? job : item,
+        ),
+      }))
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ automationBusy: false })
+    }
+  },
+
+  resumeAutomationJob: async (jobId: string) => {
+    set({ automationBusy: true, error: null })
+    try {
+      const job = await apiClient.resumeAutomationJob(jobId)
+      set((state) => ({
+        automationJobs: state.automationJobs.map((item) =>
+          item.id === job.id ? job : item,
+        ),
+      }))
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ automationBusy: false })
+    }
+  },
+
+  deleteAutomationJob: async (jobId: string) => {
+    set({ automationBusy: true, error: null })
+    try {
+      await apiClient.deleteAutomationJob(jobId)
+      set((state) => {
+        const nextRuns = { ...state.automationRuns }
+        delete nextRuns[jobId]
+        return {
+          automationJobs: state.automationJobs.filter((item) => item.id !== jobId),
+          automationRuns: nextRuns,
+        }
+      })
+      await get().refreshAutomations()
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ automationBusy: false })
+    }
+  },
+
+  runAutomationJobNow: async (jobId: string) => {
+    set({ automationBusy: true, error: null })
+    try {
+      await apiClient.runAutomationJobNow(jobId)
+      await get().refreshAutomationRuns(jobId)
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ automationBusy: false })
+    }
+  },
+
+  cancelAutomationRun: async (runId: string) => {
+    set({ automationBusy: true, error: null })
+    try {
+      await apiClient.cancelAutomationRun(runId)
+      for (const jobId of Object.keys(get().automationRuns)) {
+        await get().refreshAutomationRuns(jobId)
+      }
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ automationBusy: false })
+    }
+  },
+
+  refreshAutomationRuns: async (jobId: string) => {
+    try {
+      const payload = await apiClient.listAutomationRuns(jobId)
+      set((state) => ({
+        automationRuns: { ...state.automationRuns, [jobId]: payload.runs },
+      }))
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    }
+  },
+
+  loadAutomationArtifacts: async (runId: string) => {
+    try {
+      const payload = await apiClient.getAutomationArtifacts(runId)
+      const artifact =
+        payload.artifact ??
+        (payload.summary || payload.diff || payload.error
+          ? { summary: payload.summary, diff: payload.diff, error: payload.error }
+          : null)
+      set((state) => ({
+        automationArtifacts: {
+          ...state.automationArtifacts,
+          [runId]: artifact,
+        },
+      }))
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    }
+  },
+
+  acknowledgeAutomationNotification: async (notificationId: string) => {
+    try {
+      await apiClient.acknowledgeAutomationNotification(notificationId)
+      set((state) => ({
+        automationNotifications: state.automationNotifications.map((item) =>
+          item.id === notificationId ? { ...item, acknowledged: true } : item,
+        ),
+        automationUnreadCount: Math.max(0, state.automationUnreadCount - 1),
+      }))
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    }
+  },
 }))
 
 function connectWs(sessionId: string, set: SetState, get: GetState): void {
@@ -1134,6 +1327,56 @@ function handleEvent(event: AgentEvent, set: SetState, get: GetState): void {
           error: (payload.error as string | null) ?? null,
         },
       }))
+      break
+    }
+    case 'automation.job_status': {
+      const payload = event.payload ?? {}
+      const job = payload.job as AutomationJob | undefined
+      if (!job || !job.id) break
+      // A deleted job is announced with a synthetic status.
+      const deleted =
+        (payload.status as string) === 'deleted' ||
+        (job as { status?: string }).status === 'deleted'
+      set((state) => ({
+        automationJobs: deleted
+          ? state.automationJobs.filter((item) => item.id !== job.id)
+          : state.automationJobs.some((item) => item.id === job.id)
+            ? state.automationJobs.map((item) => (item.id === job.id ? job : item))
+            : [job, ...state.automationJobs],
+      }))
+      break
+    }
+    case 'automation.run_update': {
+      const payload = event.payload ?? {}
+      const run = payload.run as AutomationRun | undefined
+      if (!run || !run.id || !run.job_id) break
+      set((state) => {
+        const existing = state.automationRuns[run.job_id] ?? []
+        const next = existing.some((item) => item.id === run.id)
+          ? existing.map((item) => (item.id === run.id ? run : item))
+          : [run, ...existing]
+        return { automationRuns: { ...state.automationRuns, [run.job_id]: next } }
+      })
+      break
+    }
+    case 'automation.notification': {
+      const payload = event.payload ?? {}
+      const notification = payload.notification as AutomationNotification | undefined
+      if (!notification || !notification.id) break
+      set((state) => {
+        const exists = state.automationNotifications.some(
+          (item) => item.id === notification.id,
+        )
+        return {
+          automationNotifications: exists
+            ? state.automationNotifications
+            : [notification, ...state.automationNotifications],
+          automationUnreadCount:
+            !exists && !notification.acknowledged
+              ? state.automationUnreadCount + 1
+              : state.automationUnreadCount,
+        }
+      })
       break
     }
     default:

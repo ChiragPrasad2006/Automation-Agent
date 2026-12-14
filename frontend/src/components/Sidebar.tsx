@@ -96,6 +96,7 @@ export function Sidebar(): JSX.Element {
   const deleteSession = useAgentStore((s) => s.deleteSession)
   const view = useAgentStore((s) => s.view)
   const setView = useAgentStore((s) => s.setView)
+  const unreadNotifications = useAgentStore((s) => s.automationUnreadCount)
 
   return (
     <aside className="sidebar">
@@ -133,6 +134,17 @@ export function Sidebar(): JSX.Element {
           onClick={() => setView('mcp')}
         >
           MCP Servers
+        </button>
+        <button
+          className={`nav-item ${view === 'automations' ? 'nav-item-active' : ''}`}
+          onClick={() => setView('automations')}
+        >
+          Automations
+          {unreadNotifications > 0 && (
+            <span className="nav-badge" title={`${unreadNotifications} unread notifications`}>
+              {unreadNotifications}
+            </span>
+          )}
         </button>
       </nav>
 

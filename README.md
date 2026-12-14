@@ -24,16 +24,21 @@ Roadmap for later phases: [`Phases.txt`](Phases.txt).
 backend/
   main.py                 FastAPI entrypoint (127.0.0.1:8000) + lifespan hooks
   config.py               Pydantic settings + config/models.yaml loader
-  api/routes/             health, models, sessions, runs, projects, skills, context
+  api/routes/             health, models, sessions, runs, projects, skills, context,
+                          automations (Phase 6)
   api/ws.py               /ws/sessions/{session_id} structured event stream
   core/                   state, events, context_builder, orchestrator
-  providers/              base, llama_manager, openai_compat, gemini, privacy, gateway
+  providers/              base, llama_manager, openai_compat, gemini, privacy, gateway,
+                          resource_scheduler (Phase 6 priority/VRAM queue)
+  automation/             models, worker, scheduler (Phase 6 background jobs)
   execution/              win_job (shared Job Object), command_runner (safe runner)
-  projects/               scanner, environment (interpreter), git_manager (checkpoints)
+  projects/               scanner, environment (interpreter), git_manager (checkpoints
+                          + Phase 6 worktrees)
   security/               workspace (path/secret/ignore guard), policy (4-tier manager)
   skills/                 models, manager (SKILL.md discovery, ranking, loading)
   tools/                  registry, builtin_phase1, filesystem, git_tools,
-                          terminal_tools, phase2 (registration), packs, discovery, context
+                          terminal_tools, phase2 (registration), packs, discovery, context,
+                          automation_tools (Phase 6)
   storage/                db (aiosqlite), repository
 frontend/                 React 18 + TS + Vite (base './', Tauri-ready)
 config/models.yaml        the 5 model profiles
@@ -390,6 +395,19 @@ The header pill also offers **Rollback** with a confirmation prompt.
 | POST   | `/api/sessions/{id}/packs` | `{"pack_name": "git"}` — enable a pack for the session. |
 | POST   | `/api/sessions/{id}/skills` | `{"skill_name": "debugging"}` — load a skill into the session. |
 | GET    | `/api/sessions/{id}/context-preview` | Redacted effective context + token breakdown. |
+| GET    | `/api/automations/jobs` | The background automation jobs. |
+| POST   | `/api/automations/jobs` | Create a job (trigger + least-privilege permissions). |
+| GET/PATCH/DELETE | `/api/automations/jobs/{id}` | Read / update / delete a job. |
+| POST   | `/api/automations/jobs/{id}/pause` | Pause a job (its trigger is disarmed). |
+| POST   | `/api/automations/jobs/{id}/resume` | Resume a paused job. |
+| POST   | `/api/automations/jobs/{id}/run-now` | Run a job immediately. |
+| GET    | `/api/automations/jobs/{id}/runs` | The run history of a job. |
+| GET    | `/api/automations/runs/{id}` | One automation run. |
+| POST   | `/api/automations/runs/{id}/cancel` | Cancel an in-flight run. |
+| GET    | `/api/automations/runs/{id}/artifacts` | The run artifact (summary, diff, logs). |
+| GET    | `/api/automations/notifications` | The notifications (`?unread_only=true` filters). |
+| POST   | `/api/automations/notifications/{id}/ack` | Acknowledge one notification. |
+| GET    | `/api/automations/scheduler/status` | Queue depth and the active slots. |
 | WS     | `/ws/sessions/{session_id}` | Structured event stream. |
 
 Every WebSocket frame has the same shape:
@@ -401,7 +419,8 @@ Every WebSocket frame has the same shape:
 Event types: `run.started`, `step.started`, `token.delta`, `tool.proposed`,
 `approval.required`, `tool.executed`, `run.completed`, `run.failed`,
 `run.cancelled`, `run.resumed`, `checkpoint.created`, `pack.enabled`,
-`skill.loaded`, `vram.update`.
+`skill.loaded`, `vram.update`, `automation.job_status`,
+`automation.run_update`, `automation.notification`.
 
 ---
 
@@ -685,10 +704,77 @@ supervised by `DesktopControllerManager` inside a `WindowsJobObject`:
 
 ---
 
-## 12. Phase 5 boundaries
+## 12. Phase 6 — background automation, priority VRAM queue and git worktrees
+
+Phase 6 turns the agent into a **background worker** that never gets in the
+user's way.
+
+### Background jobs
+
+* **Persistent scheduler** (`backend/automation/scheduler.py`) on
+  `AsyncIOScheduler`, hydrated from SQLite (`automation_jobs`,
+  `automation_runs`, `notifications` — schema v5) on every backend boot, so a
+  restart never loses a job.
+* **Four trigger types:** `cron` (five-field expression), `interval`
+  (seconds), `manual` (Run Now only) and `file_watch` (a debounced
+  `watchdog` observer that honours the workspace guard's ignore and secret
+  rules).
+* **Least privilege:** every job declares `read_files`, `write_files`,
+  `execute_commands`, `desktop_control` and `use_worktree`.  The defaults
+  are read-only; desktop control is off.
+* **Unattended approval safety:** a background run that reaches a tool that
+  needs approval **pauses** in `waiting_approval`, persists its state and
+  raises an `automation.notification` — it never auto-approves a Tier 2/3
+  action.
+* **Artifacts:** every run writes `data/artifacts/auto_<run_id>.json` with
+  the summary, the collected diff and the tool logs.
+
+### Priority VRAM queue
+
+`backend/providers/resource_scheduler.py` puts a priority queue in front of
+the model slots:
+
+| Priority | Meaning |
+| --- | --- |
+| `P1_INTERACTIVE` | a live user chat |
+| `P2_ACTIVE_APPROVED` | a resumed `WAITING_APPROVAL` run |
+| `P3_SCHEDULED` | a scheduled or event-driven background job |
+| `P4_MAINTENANCE` | low-priority housekeeping |
+
+* A waiting `P1`/`P2` request **jumps ahead** of a queued `P3`/`P4` request.
+* The **VRAM guard** defers a background local slot when the free VRAM falls
+  below `AGENT_BACKGROUND_VRAM_THRESHOLD_MB` (default 2048 MB) or an
+  interactive run holds the GPU — a deferred run is postponed, not failed.
+* Cloud providers bypass the local GPU lock but share a concurrency cap.
+* A background worker yields the GPU between agent steps whenever an
+  interactive request is waiting (`has_interactive_waiters()`).
+
+### Git worktree isolation
+
+A background job that may write files runs in its own worktree:
+
+* `.agent_worktrees/<job_id>_<run_id>` on the branch
+  `agent/auto/<job_id>/<run_id>` — the user's active working tree is never
+  modified;
+* the branch is preserved for review and the diff is collected into the run
+  artifact;
+* read-only jobs and non-git projects read the project root directly.
+
+### Automations UI
+
+The **Automations** item in the sidebar (with an unread-notification badge)
+opens the jobs list: trigger summary, workspace, model profile, status badge
+and *Run Now / Pause / Resume / Delete*.  Each job expands into its run
+history with the status, the duration, the error/summary and a
+**Worktree Diff / Artifact** viewer.  The notifications strip shows pending
+approval runs with an **Acknowledge** button.
+
+---
+
+## 13. Phase 6 boundaries
 
 Deliberately **not** implemented yet — they belong to later phases:
-background job schedulers (APScheduler), LangGraph multi-agent graphs, LanceDB
-memory, and Tauri Rust bindings.  `AgentState` is the contract a future
+LangGraph multi-agent graphs, LanceDB vector memory, Windows Credential
+Manager/DPAPI and Tauri Rust bindings.  `AgentState` is the contract a future
 LangGraph graph will wrap, and `frontend/src/config/env.ts` centralises every
 URL so a Tauri sidecar can inject a dynamic port.

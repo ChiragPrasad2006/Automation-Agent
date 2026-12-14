@@ -719,3 +719,284 @@ class Repository:
         }
         item["config"] = config
         return item
+
+    # ------------------------------------------------------------ automation
+    async def create_automation_job(self, job: Mapping[str, Any]) -> dict[str, Any]:
+        """Insert one automation job."""
+        payload = dict(job)
+        job_id = str(payload.get("id") or new_id("job"))
+        now = utc_now()
+        async with self._session() as conn:
+            await conn.execute(
+                "INSERT INTO automation_jobs (id, name, project_id, prompt, profile_id,"
+                " trigger_type, trigger_config_json, status, permissions_json,"
+                " timeout_minutes, max_retries, last_run_at, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    job_id,
+                    str(payload.get("name") or ""),
+                    str(payload.get("project_id") or ""),
+                    str(payload.get("prompt") or ""),
+                    str(payload.get("profile_id") or ""),
+                    str(payload.get("trigger_type") or "manual"),
+                    json.dumps(payload.get("trigger_config") or {}, ensure_ascii=False),
+                    str(payload.get("status") or "active"),
+                    json.dumps(payload.get("permissions") or {}, ensure_ascii=False),
+                    int(payload.get("timeout_minutes", 30)),
+                    int(payload.get("max_retries", 0)),
+                    str(payload.get("last_run_at") or ""),
+                    now,
+                    now,
+                ),
+            )
+            await conn.commit()
+        stored = await self.get_automation_job(job_id)
+        return stored or {}
+
+    async def get_automation_job(self, job_id: str) -> dict[str, Any] | None:
+        """One automation job (``None`` when it does not exist)."""
+        async with self._session() as conn:
+            cursor = await conn.execute(
+                "SELECT * FROM automation_jobs WHERE id = ?", (str(job_id),)
+            )
+            row = await cursor.fetchone()
+        if not row:
+            return None
+        return self._automation_job_row_to_dict(row)
+
+    async def list_automation_jobs(self) -> list[dict[str, Any]]:
+        """Every automation job, newest first."""
+        async with self._session() as conn:
+            cursor = await conn.execute(
+                "SELECT * FROM automation_jobs ORDER BY created_at DESC"
+            )
+            rows = await cursor.fetchall()
+        return [self._automation_job_row_to_dict(row) for row in rows]
+
+    async def update_automation_job(
+        self, job_id: str, updates: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        """Patch one automation job."""
+        payload = dict(updates or {})
+        columns: dict[str, Any] = {}
+        for key in ("name", "project_id", "prompt", "profile_id", "trigger_type", "status"):
+            if payload.get(key) is not None:
+                columns[key] = str(payload[key])
+        if payload.get("trigger_config") is not None:
+            columns["trigger_config_json"] = json.dumps(
+                payload["trigger_config"], ensure_ascii=False
+            )
+        if payload.get("permissions") is not None:
+            columns["permissions_json"] = json.dumps(
+                payload["permissions"], ensure_ascii=False
+            )
+        if payload.get("timeout_minutes") is not None:
+            columns["timeout_minutes"] = int(payload["timeout_minutes"])
+        if payload.get("max_retries") is not None:
+            columns["max_retries"] = int(payload["max_retries"])
+        if payload.get("last_run_at") is not None:
+            columns["last_run_at"] = str(payload["last_run_at"])
+        if not columns:
+            return await self.get_automation_job(job_id)
+        assignments = ", ".join(f"{key} = ?" for key in columns)
+        values = list(columns.values()) + [utc_now(), str(job_id)]
+        async with self._session() as conn:
+            await conn.execute(
+                f"UPDATE automation_jobs SET {assignments}, updated_at = ? WHERE id = ?",
+                values,
+            )
+            await conn.commit()
+        return await self.get_automation_job(job_id)
+
+    async def delete_automation_job(self, job_id: str) -> bool:
+        """Delete one automation job (its runs and notifications go too)."""
+        async with self._session() as conn:
+            await conn.execute(
+                "DELETE FROM automation_runs WHERE job_id = ?", (str(job_id),)
+            )
+            await conn.execute(
+                "DELETE FROM notifications WHERE job_id = ?", (str(job_id),)
+            )
+            cursor = await conn.execute(
+                "DELETE FROM automation_jobs WHERE id = ?", (str(job_id),)
+            )
+            await conn.commit()
+            return cursor.rowcount > 0
+
+    @staticmethod
+    def _automation_job_row_to_dict(row: Any) -> dict[str, Any]:
+        """Decode the JSON columns of an ``automation_jobs`` row."""
+        item = dict(row)
+        item["trigger_config"] = json.loads(
+            item.pop("trigger_config_json", "{}") or "{}"
+        )
+        item["permissions"] = json.loads(item.pop("permissions_json", "{}") or "{}")
+        return item
+
+    async def create_automation_run(self, run: Mapping[str, Any]) -> dict[str, Any]:
+        """Insert one automation run."""
+        payload = dict(run)
+        run_id = str(payload.get("id") or new_id("arun"))
+        now = utc_now()
+        async with self._session() as conn:
+            await conn.execute(
+                "INSERT INTO automation_runs (id, job_id, status, session_id,"
+                " project_id, profile_id, attempt, error, summary, artifact_path,"
+                " worktree_path, worktree_branch, started_at, finished_at,"
+                " created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    run_id,
+                    str(payload.get("job_id") or ""),
+                    str(payload.get("status") or "queued"),
+                    str(payload.get("session_id") or ""),
+                    str(payload.get("project_id") or ""),
+                    str(payload.get("profile_id") or ""),
+                    int(payload.get("attempt", 0)),
+                    str(payload.get("error") or ""),
+                    str(payload.get("summary") or ""),
+                    str(payload.get("artifact_path") or ""),
+                    str(payload.get("worktree_path") or ""),
+                    str(payload.get("worktree_branch") or ""),
+                    str(payload.get("started_at") or ""),
+                    str(payload.get("finished_at") or ""),
+                    now,
+                    now,
+                ),
+            )
+            await conn.commit()
+        stored = await self.get_automation_run(run_id)
+        return stored or {}
+
+    async def get_automation_run(self, run_id: str) -> dict[str, Any] | None:
+        """One automation run (``None`` when it does not exist)."""
+        async with self._session() as conn:
+            cursor = await conn.execute(
+                "SELECT * FROM automation_runs WHERE id = ?", (str(run_id),)
+            )
+            row = await cursor.fetchone()
+        return dict(row) if row else None
+
+    async def list_automation_runs(
+        self, job_id: str = "", limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """The runs of one job (or every run), newest first."""
+        async with self._session() as conn:
+            if job_id:
+                cursor = await conn.execute(
+                    "SELECT * FROM automation_runs WHERE job_id = ?"
+                    " ORDER BY created_at DESC LIMIT ?",
+                    (str(job_id), int(limit)),
+                )
+            else:
+                cursor = await conn.execute(
+                    "SELECT * FROM automation_runs ORDER BY created_at DESC LIMIT ?",
+                    (int(limit),),
+                )
+            rows = await cursor.fetchall()
+        return [dict(row) for row in rows]
+
+    async def update_automation_run(
+        self, run_id: str, updates: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        """Patch one automation run."""
+        payload = dict(updates or {})
+        columns: dict[str, Any] = {}
+        for key in (
+            "job_id",
+            "status",
+            "session_id",
+            "project_id",
+            "profile_id",
+            "error",
+            "summary",
+            "artifact_path",
+            "worktree_path",
+            "worktree_branch",
+            "started_at",
+            "finished_at",
+        ):
+            if payload.get(key) is not None:
+                columns[key] = str(payload[key])
+        if payload.get("attempt") is not None:
+            columns["attempt"] = int(payload["attempt"])
+        if not columns:
+            return await self.get_automation_run(run_id)
+        assignments = ", ".join(f"{key} = ?" for key in columns)
+        values = list(columns.values()) + [utc_now(), str(run_id)]
+        async with self._session() as conn:
+            await conn.execute(
+                f"UPDATE automation_runs SET {assignments}, updated_at = ? WHERE id = ?",
+                values,
+            )
+            await conn.commit()
+        return await self.get_automation_run(run_id)
+
+    async def create_notification(self, notification: Mapping[str, Any]) -> dict[str, Any]:
+        """Insert one notification."""
+        payload = dict(notification)
+        notification_id = str(payload.get("id") or new_id("note"))
+        async with self._session() as conn:
+            await conn.execute(
+                "INSERT INTO notifications (id, job_id, run_id, kind, severity, title,"
+                " message, acknowledged, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    notification_id,
+                    str(payload.get("job_id") or ""),
+                    str(payload.get("run_id") or ""),
+                    str(payload.get("kind") or "info"),
+                    str(payload.get("severity") or "info"),
+                    str(payload.get("title") or ""),
+                    str(payload.get("message") or ""),
+                    1 if payload.get("acknowledged") else 0,
+                    str(payload.get("created_at") or utc_now()),
+                ),
+            )
+            await conn.commit()
+        stored = await self.get_notification(notification_id)
+        return stored or {}
+
+    async def get_notification(self, notification_id: str) -> dict[str, Any] | None:
+        """One notification (``None`` when it does not exist)."""
+        async with self._session() as conn:
+            cursor = await conn.execute(
+                "SELECT * FROM notifications WHERE id = ?", (str(notification_id),)
+            )
+            row = await cursor.fetchone()
+        return self._notification_row_to_dict(row) if row else None
+
+    async def list_notifications(
+        self, *, unread_only: bool = False, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """The notifications, newest first."""
+        async with self._session() as conn:
+            if unread_only:
+                cursor = await conn.execute(
+                    "SELECT * FROM notifications WHERE acknowledged = 0"
+                    " ORDER BY created_at DESC LIMIT ?",
+                    (int(limit),),
+                )
+            else:
+                cursor = await conn.execute(
+                    "SELECT * FROM notifications ORDER BY created_at DESC LIMIT ?",
+                    (int(limit),),
+                )
+            rows = await cursor.fetchall()
+        return [self._notification_row_to_dict(row) for row in rows]
+
+    async def acknowledge_notification(self, notification_id: str) -> bool:
+        """Mark one notification as acknowledged."""
+        async with self._session() as conn:
+            cursor = await conn.execute(
+                "UPDATE notifications SET acknowledged = 1 WHERE id = ?",
+                (str(notification_id),),
+            )
+            await conn.commit()
+            return cursor.rowcount > 0
+
+    @staticmethod
+    def _notification_row_to_dict(row: Any) -> dict[str, Any]:
+        """Decode the ``acknowledged`` column of a ``notifications`` row."""
+        item = dict(row)
+        item["acknowledged"] = bool(item.get("acknowledged", 0))
+        return item

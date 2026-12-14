@@ -24,6 +24,45 @@ PACK_EXECUTION = "execution"
 PACK_FILE_OPS = "file_ops"
 PACK_META = "meta"
 PACK_DESKTOP = "desktop"
+PACK_AUTOMATION = "automation"
+
+#: The Phase 6 automation tools.
+AUTOMATION_TOOL_NAMES: tuple[str, ...] = (
+    "automation.list_jobs",
+    "automation.get_job_status",
+    "automation.get_execution_history",
+    "automation.get_artifacts",
+    "automation.create_job",
+    "automation.pause_job",
+    "automation.resume_job",
+    "automation.cancel_job",
+)
+
+#: The Tier 0 (read) automation tools.
+AUTOMATION_READ_TOOL_NAMES: tuple[str, ...] = (
+    "automation.list_jobs",
+    "automation.get_job_status",
+    "automation.get_execution_history",
+    "automation.get_artifacts",
+)
+
+#: The Tier 2 (mutate, approval-bound) automation tools.
+AUTOMATION_MUTATE_TOOL_NAMES: tuple[str, ...] = (
+    "automation.create_job",
+    "automation.pause_job",
+    "automation.resume_job",
+    "automation.cancel_job",
+)
+
+#: The deterministic pre-classifier keywords of the automation pack.
+AUTOMATION_PRECLASSIFIER_KEYWORDS: tuple[str, ...] = (
+    "schedule",
+    "cron",
+    "nightly",
+    "background job",
+    "automate",
+    "watch folder",
+)
 
 DESKTOP_TOOL_NAMES: tuple[str, ...] = (
     "desktop.list_windows",
@@ -157,6 +196,20 @@ PACK_DEFINITIONS: dict[str, CapabilityPack] = {
         ),
         always_loaded=True,
     ),
+    # Phase 6 — the automation pack.  It is declared statically so the
+    # tool-to-pack index is complete, but it stays *unavailable* until the
+    # automation scheduler is wired into the backend (the dynamic registry
+    # entry overrides this one).
+    PACK_AUTOMATION: CapabilityPack(
+        name=PACK_AUTOMATION,
+        description=(
+            "Background automation: create, inspect and control scheduled "
+            "jobs that run unattended with least-privilege permissions."
+        ),
+        tools=AUTOMATION_TOOL_NAMES,
+        keywords=AUTOMATION_PRECLASSIFIER_KEYWORDS,
+        available=False,
+    ),
 }
 
 #: Packs that are active in every session, whatever the user asked for.
@@ -213,6 +266,30 @@ def desktop_pack(*, available: bool = True) -> CapabilityPack:
         keywords=DESKTOP_PRECLASSIFIER_KEYWORDS,
         available=available,
     )
+
+
+def automation_pack(*, available: bool = True) -> CapabilityPack:
+    """Build the capability pack descriptor for the automation subsystem.
+
+    The pack is a **dynamic** pack: it is published when the automation
+    scheduler is wired into the backend, so a session never sees the
+    automation tools while the subsystem is unavailable.
+    """
+    return CapabilityPack(
+        name=PACK_AUTOMATION,
+        description=(
+            "Background automation: create, inspect and control scheduled "
+            "jobs that run unattended with least-privilege permissions."
+        ),
+        tools=AUTOMATION_TOOL_NAMES,
+        keywords=AUTOMATION_PRECLASSIFIER_KEYWORDS,
+        available=available,
+    )
+
+
+def register_automation_pack(*, available: bool = True) -> CapabilityPack:
+    """Publish or update the ``automation`` pack in the dynamic pack registry."""
+    return register_dynamic_pack(automation_pack(available=available))
 
 
 def register_desktop_pack(*, available: bool = True) -> CapabilityPack:
@@ -279,13 +356,18 @@ def dynamic_packs() -> dict[str, CapabilityPack]:
 
 
 def get_pack(name: str) -> CapabilityPack | None:
-    """Return the pack with this name, or ``None`` when it is unknown."""
+    """Return the pack with this name, or ``None`` when it is unknown.
+
+    A dynamic pack wins over a static one with the same name — that is how
+    the ``desktop`` and ``automation`` packs are published as *available*
+    once their subsystem is wired into the backend.
+    """
     key = str(name).strip()
-    pack = PACK_DEFINITIONS.get(key)
-    if pack is not None:
-        return pack
     with _DYNAMIC_LOCK:
-        return _DYNAMIC_PACKS.get(key)
+        dynamic = _DYNAMIC_PACKS.get(key)
+    if dynamic is not None:
+        return dynamic
+    return PACK_DEFINITIONS.get(key)
 
 
 def list_packs() -> list[CapabilityPack]:
@@ -331,7 +413,7 @@ def normalize_enabled_packs(packs: Iterable[str] | None) -> list[str]:
         for name in sorted(names)
         if name in known_names
         or name.startswith(PACK_MCP_PREFIX)
-        or name == PACK_DESKTOP
+        or name in (PACK_DESKTOP, PACK_AUTOMATION)
     ]
     return known
 
@@ -383,9 +465,14 @@ def classify_prompt(prompt: str) -> list[str]:
 
 __all__ = [
     "ALWAYS_LOADED_PACKS",
+    "AUTOMATION_MUTATE_TOOL_NAMES",
+    "AUTOMATION_PRECLASSIFIER_KEYWORDS",
+    "AUTOMATION_READ_TOOL_NAMES",
+    "AUTOMATION_TOOL_NAMES",
     "DESKTOP_PRECLASSIFIER_KEYWORDS",
     "DESKTOP_TOOL_NAMES",
     "MCP_PRECLASSIFIER_HINTS",
+    "PACK_AUTOMATION",
     "PACK_BY_TOOL",
     "PACK_CORE",
     "PACK_DEFINITIONS",
@@ -396,6 +483,7 @@ __all__ = [
     "PACK_MCP_PREFIX",
     "PACK_META",
     "CapabilityPack",
+    "automation_pack",
     "classify_prompt",
     "default_enabled_packs",
     "desktop_pack",
@@ -406,6 +494,7 @@ __all__ = [
     "mcp_pack_keywords",
     "normalize_enabled_packs",
     "pack_for_tool",
+    "register_automation_pack",
     "register_desktop_pack",
     "register_dynamic_pack",
     "set_dynamic_pack_available",

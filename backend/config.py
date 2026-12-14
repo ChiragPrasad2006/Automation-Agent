@@ -96,6 +96,12 @@ class Settings(BaseSettings):
     desktop_port: int = Field(default=8082, validation_alias="AGENT_DESKTOP_PORT")
     desktop_dry_run: bool = Field(default=False, validation_alias="DESKTOP_DRY_RUN")
 
+    # Phase 6 — the free VRAM (in MB) a background run needs before the
+    # VRAM guard lets it take the local GPU slot.
+    background_vram_threshold_mb: int = Field(
+        default=2048, validation_alias="AGENT_BACKGROUND_VRAM_THRESHOLD_MB"
+    )
+
     def resolved_db_path(self) -> Path:
         path = self.db_path
         if not path.is_absolute():

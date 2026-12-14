@@ -36,6 +36,10 @@ class EventType(str, Enum):
     MCP_SERVER_STATUS = "mcp.server_status"
     # Phase 5 — isolated desktop controller lifecycle (stopped/starting/running/killed/error).
     DESKTOP_STATUS = "desktop.status"
+    # Phase 6 — the automation subsystem.
+    AUTOMATION_JOB_STATUS = "automation.job_status"
+    AUTOMATION_RUN_UPDATE = "automation.run_update"
+    AUTOMATION_NOTIFICATION = "automation.notification"
 
 
 class AgentEvent(BaseModel):

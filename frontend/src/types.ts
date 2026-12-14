@@ -93,6 +93,9 @@ export type AgentEventType =
   | 'skill.loaded'
   | 'mcp.server_status'
   | 'desktop.status'
+  | 'automation.job_status'
+  | 'automation.run_update'
+  | 'automation.notification'
   | 'vram.update'
   | 'ws.connected'
   | 'ws.ping'
@@ -385,4 +388,115 @@ export interface DesktopStatus {
   dry_run: boolean
   hotkey_active?: boolean
   error: string | null
+}
+
+/* ------------------------------------------------------------- Phase 6 */
+
+export type AutomationTriggerType = 'cron' | 'interval' | 'file_watch' | 'manual'
+
+export type AutomationJobStatus = 'active' | 'paused' | 'disabled'
+
+export type AutomationRunStatus =
+  | 'queued'
+  | 'running'
+  | 'waiting_approval'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'deferred'
+
+/** The least-privilege permissions of a background job. */
+export interface AutomationPermissions {
+  read_files: boolean
+  write_files: boolean
+  execute_commands: boolean
+  desktop_control: boolean
+  use_worktree: boolean
+}
+
+export interface AutomationJob {
+  id: string
+  name: string
+  project_id: string
+  prompt: string
+  profile_id: string
+  trigger_type: AutomationTriggerType
+  trigger_config: Record<string, unknown>
+  status: AutomationJobStatus
+  permissions: AutomationPermissions
+  timeout_minutes: number
+  max_retries: number
+  last_run_at: string
+  created_at: string
+  updated_at: string
+}
+
+export interface AutomationRun {
+  id: string
+  job_id: string
+  status: AutomationRunStatus
+  session_id: string
+  project_id: string
+  profile_id: string
+  attempt: number
+  error: string
+  summary: string
+  artifact_path: string
+  worktree_path: string
+  worktree_branch: string
+  started_at: string
+  finished_at: string
+  created_at: string
+  updated_at: string
+}
+
+export interface AutomationNotification {
+  id: string
+  job_id: string
+  run_id: string
+  kind: string
+  severity: string
+  title: string
+  message: string
+  acknowledged: boolean
+  created_at: string
+}
+
+/** The status of the persistent scheduler and the resource scheduler. */
+export interface AutomationSchedulerStatus {
+  running: boolean
+  jobs: number
+  active_runs: number
+  watchers: number
+  queue_depth: number
+  active_interactive: number
+  active_background: number
+  resource_scheduler: Record<string, unknown>
+}
+
+/** The body of the "New Automation" form. */
+export interface AutomationJobCreatePayload {
+  name: string
+  project_id: string
+  prompt: string
+  profile_id: string
+  trigger_type: AutomationTriggerType
+  trigger_config: Record<string, unknown>
+  permissions: AutomationPermissions
+  timeout_minutes: number
+  max_retries: number
+}
+
+/** The artifact of one automation run (summary, diff and tool logs). */
+export interface AutomationArtifact {
+  run_id?: string
+  job_id?: string
+  status?: string
+  summary?: string
+  diff?: string
+  error?: string
+  logs?: Array<Record<string, unknown>>
+  worktree_path?: string
+  worktree_branch?: string
+  [key: string]: unknown
 }

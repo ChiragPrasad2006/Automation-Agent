@@ -7,7 +7,7 @@ from pathlib import Path
 
 import aiosqlite
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -122,6 +122,61 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
 );
 
 CREATE INDEX IF NOT EXISTS idx_mcp_servers_enabled ON mcp_servers(enabled);
+
+-- Phase 6 — the persistent automation subsystem.
+CREATE TABLE IF NOT EXISTS automation_jobs (
+    id                TEXT PRIMARY KEY,
+    name              TEXT NOT NULL DEFAULT '',
+    project_id        TEXT NOT NULL DEFAULT '',
+    prompt            TEXT NOT NULL DEFAULT '',
+    profile_id        TEXT NOT NULL DEFAULT '',
+    trigger_type      TEXT NOT NULL DEFAULT 'manual',
+    trigger_config_json TEXT NOT NULL DEFAULT '{}',
+    status            TEXT NOT NULL DEFAULT 'active',
+    permissions_json  TEXT NOT NULL DEFAULT '{}',
+    timeout_minutes   INTEGER NOT NULL DEFAULT 30,
+    max_retries       INTEGER NOT NULL DEFAULT 0,
+    last_run_at       TEXT NOT NULL DEFAULT '',
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_automation_jobs_status ON automation_jobs(status);
+
+CREATE TABLE IF NOT EXISTS automation_runs (
+    id                TEXT PRIMARY KEY,
+    job_id            TEXT NOT NULL DEFAULT '',
+    status            TEXT NOT NULL DEFAULT 'queued',
+    session_id        TEXT NOT NULL DEFAULT '',
+    project_id        TEXT NOT NULL DEFAULT '',
+    profile_id        TEXT NOT NULL DEFAULT '',
+    attempt           INTEGER NOT NULL DEFAULT 0,
+    error             TEXT NOT NULL DEFAULT '',
+    summary           TEXT NOT NULL DEFAULT '',
+    artifact_path     TEXT NOT NULL DEFAULT '',
+    worktree_path     TEXT NOT NULL DEFAULT '',
+    worktree_branch   TEXT NOT NULL DEFAULT '',
+    started_at        TEXT NOT NULL DEFAULT '',
+    finished_at       TEXT NOT NULL DEFAULT '',
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_automation_runs_job ON automation_runs(job_id, created_at);
+
+CREATE TABLE IF NOT EXISTS notifications (
+    id                TEXT PRIMARY KEY,
+    job_id            TEXT NOT NULL DEFAULT '',
+    run_id            TEXT NOT NULL DEFAULT '',
+    kind              TEXT NOT NULL DEFAULT 'info',
+    severity          TEXT NOT NULL DEFAULT 'info',
+    title             TEXT NOT NULL DEFAULT '',
+    message           TEXT NOT NULL DEFAULT '',
+    acknowledged      INTEGER NOT NULL DEFAULT 0,
+    created_at        TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_notifications_ack ON notifications(acknowledged, created_at);
 """
 
 
