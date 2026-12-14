@@ -128,6 +128,12 @@ export function Sidebar(): JSX.Element {
         >
           Skills
         </button>
+        <button
+          className={`nav-item ${view === 'mcp' ? 'nav-item-active' : ''}`}
+          onClick={() => setView('mcp')}
+        >
+          MCP Servers
+        </button>
       </nav>
 
       <WorkspaceList />

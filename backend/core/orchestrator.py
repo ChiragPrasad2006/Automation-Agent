@@ -434,6 +434,13 @@ class Orchestrator:
                             "tool_call": pending.tool_call.model_dump(),
                             "tier": pending.tier,
                             "preview": pending.preview,
+                            "server_id": pending.server_id,
+                            "mcp_tool_name": pending.mcp_tool_name,
+                            "source": (
+                                "mcp"
+                                if pending.server_id
+                                else "native"
+                            ),
                         },
                     )
                     return state
@@ -589,15 +596,34 @@ class Orchestrator:
             if self._requires_approval(spec, context):
                 preview = await self._preview_tool_call(state, call, context)
                 state.pending_tool_calls = list(tool_calls[index + 1 :])
-                return PendingApproval(
+                pending = PendingApproval(
                     tool_call=call,
                     tier=tier,
                     preview=preview,
                 )
+                # Phase 4 — label an MCP tool call with its server and the
+                # original (un-namespaced) tool name so the approval card
+                # can show ``MCP: <server_id>``.
+                if getattr(spec, "source", "native") == "mcp":
+                    pending.server_id = getattr(spec, "server_id", None)
+                    pending.mcp_tool_name = self._mcp_tool_name(call.name)
+                return pending
 
             await self._execute_tool(state, call, context=context)
 
         return None
+
+    @staticmethod
+    def _mcp_tool_name(namespaced_name: str) -> str:
+        """The original tool name of ``mcp.<server_id>.<tool>``."""
+        raw = str(namespaced_name)
+        if not raw.startswith("mcp."):
+            return raw
+        remainder = raw[len("mcp.") :]
+        server_id, separator, tool_name = remainder.partition(".")
+        if not separator or not server_id or not tool_name:
+            return raw
+        return tool_name
 
     async def _append_reflection(self, state: AgentState, reflection: str) -> None:
         """Append a reflection hint to the history (never to the prefix)."""
@@ -864,6 +890,9 @@ class Orchestrator:
                     "tool_call": next_pending.tool_call.model_dump(),
                     "tier": next_pending.tier,
                     "preview": next_pending.preview,
+                    "server_id": next_pending.server_id,
+                    "mcp_tool_name": next_pending.mcp_tool_name,
+                    "source": ("mcp" if next_pending.server_id else "native"),
                 },
             )
             return state
@@ -954,6 +983,11 @@ class Orchestrator:
         pack = get_pack(pack_name)
         if pack is None:
             raise KeyError(f"Unknown capability pack: {pack_name}")
+        if not pack.available:
+            raise ValueError(
+                f"Capability pack {pack.name!r} is unavailable — its MCP server "
+                "is not connected"
+            )
         session = await self.repository.get_session(session_id)
         if not session:
             raise KeyError(f"Unknown session: {session_id}")

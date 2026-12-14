@@ -68,6 +68,69 @@ function PreviewBody({ preview }: { preview: ApprovalPreview }): JSX.Element | n
     )
   }
 
+  if (preview.kind === 'desktop') {
+    const selectorText = preview.selector
+      ? Object.entries(preview.selector)
+          .map(([k, v]) => `${k}=${JSON.stringify(v)}`)
+          .join(', ')
+      : ''
+    const coordsText = preview.coordinates
+      ? preview.coordinates.start_x !== undefined
+        ? `(${preview.coordinates.start_x}, ${preview.coordinates.start_y}) → (${preview.coordinates.end_x}, ${preview.coordinates.end_y})`
+        : `(${preview.coordinates.x}, ${preview.coordinates.y})`
+      : ''
+    return (
+      <div className="approval-preview">
+        <div className="approval-meta">
+          {preview.action && (
+            <div>
+              <span className="approval-meta-label">action</span>
+              <code>{preview.action}</code>
+            </div>
+          )}
+          {preview.target_window && (
+            <div>
+              <span className="approval-meta-label">window</span>
+              <code>{preview.target_window}</code>
+            </div>
+          )}
+          {selectorText && (
+            <div>
+              <span className="approval-meta-label">selector</span>
+              <code>{selectorText}</code>
+            </div>
+          )}
+          {coordsText && (
+            <div>
+              <span className="approval-meta-label">coords</span>
+              <code>{coordsText}</code>
+            </div>
+          )}
+          {preview.keys && preview.keys.length > 0 && (
+            <div>
+              <span className="approval-meta-label">keys</span>
+              <code>{preview.keys.join(' + ')}</code>
+            </div>
+          )}
+          {preview.text && (
+            <div>
+              <span className="approval-meta-label">text</span>
+              <code>{preview.text}</code>
+            </div>
+          )}
+          {preview.direction && (
+            <div>
+              <span className="approval-meta-label">scroll</span>
+              <code>
+                {preview.direction} × {preview.amount ?? 3}
+              </code>
+            </div>
+          )}
+        </div>
+      </div>
+    )
+  }
+
   if (preview.kind === 'error') {
     return <div className="approval-note approval-note-error">{preview.message}</div>
   }
@@ -77,6 +140,21 @@ function PreviewBody({ preview }: { preview: ApprovalPreview }): JSX.Element | n
   }
 
   return null
+}
+
+/**
+ * The MCP server of a namespaced tool name.
+ *
+ * `mcp.<server_id>.<tool>` -> `<server_id>`.  Returns an empty string for a
+ * native tool.
+ */
+function mcpServerIdOf(toolName: string): string {
+  const raw = String(toolName ?? '')
+  if (!raw.startsWith('mcp.')) return ''
+  const rest = raw.slice(4)
+  const separator = rest.indexOf('.')
+  if (separator <= 0) return ''
+  return rest.slice(0, separator)
 }
 
 export function ApprovalCard(): JSX.Element | null {
@@ -89,11 +167,16 @@ export function ApprovalCard(): JSX.Element | null {
 
   const tier = (pending.tier ?? 2) as PermissionTier
   const tierLabel = TIER_LABELS[tier] ?? `Tier ${tier}`
+  // Phase 4 — an MCP tool call is labelled with its server.
+  const serverId = pending.serverId ?? mcpServerIdOf(pending.toolName)
+  const isDesktop = pending.toolName.startsWith('desktop.')
 
   return (
     <div className="approval-card">
       <div className="approval-head">
         <span className="approval-badge">Approval required</span>
+        {serverId && <span className="approval-mcp-badge">MCP: {serverId}</span>}
+        {isDesktop && <span className="approval-desktop-badge">Desktop Action</span>}
         <span className="approval-tool">{pending.toolName}</span>
         <span className={`tier-badge tier-${tier}`}>{tierLabel}</span>
       </div>

@@ -81,11 +81,17 @@ def list_packs_payload(context: Any = None) -> dict[str, Any]:
 def enable_pack_payload(pack_name: str, context: Any = None) -> dict[str, Any]:
     """The payload of ``tools.enable_pack``.
 
-    Raises :class:`ValueError` when the pack is unknown.
+    Raises :class:`ValueError` when the pack is unknown or unavailable (an
+    MCP pack whose server is disconnected).
     """
     pack = get_pack(pack_name)
     if pack is None:
         raise ValueError(f"Unknown capability pack: {pack_name!r}")
+    if not pack.available:
+        raise ValueError(
+            f"Capability pack {pack.name!r} is unavailable — its MCP server is "
+            "not connected"
+        )
     enabled = _enabled_packs(context)
     if pack.name not in enabled:
         enabled = normalize_enabled_packs([*enabled, pack.name])

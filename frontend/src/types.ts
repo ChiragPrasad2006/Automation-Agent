@@ -91,6 +91,8 @@ export type AgentEventType =
   | 'checkpoint.created'
   | 'pack.enabled'
   | 'skill.loaded'
+  | 'mcp.server_status'
+  | 'desktop.status'
   | 'vram.update'
   | 'ws.connected'
   | 'ws.ping'
@@ -114,7 +116,7 @@ export const TIER_LABELS: Record<PermissionTier, string> = {
 
 /** The pre-approval payload attached to a pending tool call. */
 export interface ApprovalPreview {
-  kind: 'diff' | 'command' | 'text' | 'error'
+  kind: 'diff' | 'command' | 'text' | 'error' | 'desktop'
   path?: string
   diff?: string
   command?: string
@@ -124,6 +126,17 @@ export interface ApprovalPreview {
   content?: string
   message?: string
   lines_changed?: number
+  action?: string
+  target_window?: string
+  selector?: Record<string, string>
+  coordinates?: Record<string, number>
+  text?: string
+  keys?: string[]
+  button?: string
+  clicks?: number
+  direction?: string
+  amount?: number
+  press_enter?: boolean
 }
 
 export interface ProjectTier {
@@ -204,6 +217,9 @@ export interface PersistedAgentState {
     tier: number
     requested_at: string
     preview?: ApprovalPreview | null
+    /** Phase 4 — set when the pending call is an MCP tool. */
+    server_id?: string | null
+    mcp_tool_name?: string | null
   } | null
   error: string | null
 }
@@ -262,4 +278,111 @@ export interface ContextPreview {
   tokens: TokenBreakdown
   token_breakdown: TokenBreakdown
   dynamic_discovery_enabled: boolean
+}
+
+/* ------------------------------------------------------------- Phase 4 */
+
+export type McpTransport = 'stdio' | 'http'
+
+export type McpServerStatus = 'disconnected' | 'connecting' | 'connected' | 'error'
+
+/** The per-tool override of a server's defaults. */
+export interface McpToolOverride {
+  enabled: boolean
+  tier: number | null
+}
+
+export interface McpTool {
+  server_id: string
+  mcp_tool_name: string
+  namespaced_name: string
+  description: string
+  input_schema: Record<string, unknown>
+  enabled: boolean
+  tier: number
+  registered?: boolean
+}
+
+export interface McpServer {
+  server_id: string
+  name: string
+  transport: McpTransport
+  command: string
+  args: string[]
+  url: string
+  /** The masked environment-variable references — never the values. */
+  env_refs: string[]
+  headers_env_refs: string[]
+  enabled: boolean
+  default_tier: number
+  project_ids: string[]
+  tool_overrides: Record<string, McpToolOverride>
+  status: McpServerStatus
+  last_error: string
+  connected_at: string
+  tool_count: number
+  enabled_tool_count: number
+  pack: string
+}
+
+export interface McpServerListResponse {
+  servers: McpServer[]
+  count: number
+}
+
+export interface McpServerToolsResponse {
+  server_id: string
+  tools: McpTool[]
+  count: number
+}
+
+export interface McpLifecycleResponse {
+  server_id: string
+  status: McpServerStatus
+  last_error: string
+  tool_count?: number
+  connected_at?: string
+}
+
+/** The body of the "Add MCP Server" form. */
+export interface McpServerCreatePayload {
+  server_id: string
+  name: string
+  transport: McpTransport
+  command: string
+  args: string[]
+  url: string
+  env_refs: string[]
+  headers_env_refs: string[]
+  enabled: boolean
+  default_tier: number
+}
+
+/** The body of a server update (every field is optional). */
+export interface McpServerUpdatePayload {
+  name?: string
+  transport?: McpTransport
+  command?: string
+  args?: string[]
+  url?: string
+  env_refs?: string[]
+  headers_env_refs?: string[]
+  enabled?: boolean
+  default_tier?: number
+  tool_overrides?: Record<string, McpToolOverride>
+}
+
+/* ------------------------------------------------------------- Phase 5 */
+
+export type DesktopStateStatus = 'stopped' | 'starting' | 'running' | 'killed' | 'error'
+
+export interface DesktopStatus {
+  status: DesktopStateStatus
+  running: boolean
+  killed: boolean
+  pid: number | null
+  port: number
+  dry_run: boolean
+  hotkey_active?: boolean
+  error: string | null
 }

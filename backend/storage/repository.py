@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Mapping
 
 import aiosqlite
 
@@ -593,4 +593,129 @@ class Repository:
             return None
         item = dict(row)
         item["files"] = json.loads(item.pop("files_json", "[]") or "[]")
+        return item
+
+    # --------------------------------------------------------------- MCP servers
+    async def list_mcp_servers(self) -> list[dict[str, Any]]:
+        """Every persisted MCP server configuration.
+
+        The rows carry the configuration of a server as stored by the API.
+        Only environment-variable *references* are persisted — never a
+        raw token.
+        """
+        async with self._session() as conn:
+            cursor = await conn.execute(
+                "SELECT * FROM mcp_servers ORDER BY server_id ASC"
+            )
+            rows = await cursor.fetchall()
+        return [self._mcp_row_to_dict(row) for row in rows]
+
+    async def get_mcp_server(self, server_id: str) -> dict[str, Any] | None:
+        """One persisted MCP server configuration (``None`` when absent)."""
+        async with self._session() as conn:
+            cursor = await conn.execute(
+                "SELECT * FROM mcp_servers WHERE server_id = ?", (str(server_id),)
+            )
+            row = await cursor.fetchone()
+        return self._mcp_row_to_dict(row) if row else None
+
+    async def upsert_mcp_server(self, config: Mapping[str, Any]) -> dict[str, Any]:
+        """Insert or update the configuration of an MCP server."""
+        payload = dict(config or {})
+        server_id = str(payload.get("server_id") or "").strip()
+        if not server_id:
+            raise ValueError("server_id must not be empty")
+        now = utc_now()
+        args = list(payload.get("args") or [])
+        env_refs = list(payload.get("env_refs") or [])
+        headers_env_refs = list(payload.get("headers_env_refs") or [])
+        project_ids = list(payload.get("project_ids") or [])
+        tool_overrides = dict(payload.get("tool_overrides") or {})
+        transport = str(payload.get("transport") or "stdio")
+        enabled = 1 if payload.get("enabled") else 0
+        default_tier = int(payload.get("default_tier", 2))
+        name = str(payload.get("name") or "")
+        command = str(payload.get("command") or "")
+        url = str(payload.get("url") or "")
+
+        async with self._session() as conn:
+            await conn.execute(
+                "INSERT INTO mcp_servers (id, server_id, name, transport, command,"
+                " args_json, url, env_refs_json, headers_env_refs_json, enabled,"
+                " default_tier, project_ids_json, tool_overrides_json,"
+                " created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(server_id) DO UPDATE SET name = excluded.name,"
+                " transport = excluded.transport, command = excluded.command,"
+                " args_json = excluded.args_json, url = excluded.url,"
+                " env_refs_json = excluded.env_refs_json,"
+                " headers_env_refs_json = excluded.headers_env_refs_json,"
+                " enabled = excluded.enabled, default_tier = excluded.default_tier,"
+                " project_ids_json = excluded.project_ids_json,"
+                " tool_overrides_json = excluded.tool_overrides_json,"
+                " updated_at = excluded.updated_at",
+                (
+                    new_id("mcp"),
+                    server_id,
+                    name,
+                    transport,
+                    command,
+                    json.dumps(args, ensure_ascii=False),
+                    url,
+                    json.dumps(env_refs, ensure_ascii=False),
+                    json.dumps(headers_env_refs, ensure_ascii=False),
+                    enabled,
+                    default_tier,
+                    json.dumps(project_ids, ensure_ascii=False),
+                    json.dumps(tool_overrides, ensure_ascii=False, sort_keys=True),
+                    now,
+                    now,
+                ),
+            )
+            await conn.commit()
+        stored = await self.get_mcp_server(server_id)
+        return stored or {}
+
+    async def update_mcp_server(
+        self, server_id: str, config: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        """Update the configuration of an MCP server."""
+        existing = await self.get_mcp_server(server_id)
+        if existing is None:
+            return None
+        merged = dict(existing.get("config") or {})
+        merged.update({k: v for k, v in dict(config or {}).items() if v is not None})
+        merged["server_id"] = str(server_id)
+        return await self.upsert_mcp_server(merged)
+
+    async def delete_mcp_server(self, server_id: str) -> bool:
+        """Delete an MCP server configuration."""
+        async with self._session() as conn:
+            cursor = await conn.execute(
+                "DELETE FROM mcp_servers WHERE server_id = ?", (str(server_id),)
+            )
+            await conn.commit()
+            return cursor.rowcount > 0
+
+    @staticmethod
+    def _mcp_row_to_dict(row: Any) -> dict[str, Any]:
+        """Decode the JSON columns of an ``mcp_servers`` row."""
+        item = dict(row)
+        config = {
+            "server_id": item.get("server_id") or "",
+            "name": item.get("name") or "",
+            "transport": item.get("transport") or "stdio",
+            "command": item.get("command") or "",
+            "args": json.loads(item.pop("args_json", "[]") or "[]"),
+            "url": item.get("url") or "",
+            "env_refs": json.loads(item.pop("env_refs_json", "[]") or "[]"),
+            "headers_env_refs": json.loads(
+                item.pop("headers_env_refs_json", "[]") or "[]"
+            ),
+            "enabled": bool(item.get("enabled", 0)),
+            "default_tier": int(item.get("default_tier", 2)),
+            "project_ids": json.loads(item.pop("project_ids_json", "[]") or "[]"),
+            "tool_overrides": json.loads(item.pop("tool_overrides_json", "{}") or "{}"),
+        }
+        item["config"] = config
         return item

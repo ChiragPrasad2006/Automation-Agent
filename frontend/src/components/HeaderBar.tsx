@@ -61,6 +61,23 @@ export function HeaderBar(): JSX.Element {
   const enabledPacks = useAgentStore((s) => s.enabledPacks)
   const loadedSkills = useAgentStore((s) => s.loadedSkills)
   const setContextPreviewOpen = useAgentStore((s) => s.setContextPreviewOpen)
+  const desktopStatus = useAgentStore((s) => s.desktopStatus)
+  const desktopBusy = useAgentStore((s) => s.desktopBusy)
+  const toggleDesktop = useAgentStore((s) => s.toggleDesktop)
+  const emergencyStopDesktop = useAgentStore((s) => s.emergencyStopDesktop)
+
+  const desktopLabel = desktopStatus.killed
+    ? 'Desktop: KILLED'
+    : desktopStatus.status === 'starting'
+      ? 'Desktop: Starting'
+      : desktopStatus.running
+        ? 'Desktop: On'
+        : 'Desktop: Off'
+  const desktopClass = desktopStatus.killed
+    ? 'desktop-pill desktop-pill-killed'
+    : desktopStatus.running
+      ? 'desktop-pill desktop-pill-on'
+      : 'desktop-pill'
 
   const active = profiles.find((p) => p.id === activeProfileId)
   const providerBadge = active?.is_local ? 'LOCAL' : 'CLOUD'
@@ -108,6 +125,32 @@ export function HeaderBar(): JSX.Element {
       </div>
 
       <div className="header-right">
+        <div className="desktop-controls">
+          <button
+            className={desktopClass}
+            disabled={desktopBusy}
+            onClick={() => void toggleDesktop()}
+            title={
+              desktopStatus.killed
+                ? 'Emergency kill switch active — click to reset'
+                : desktopStatus.running
+                  ? 'Click to stop isolated desktop controller'
+                  : 'Click to start isolated desktop controller'
+            }
+          >
+            {desktopLabel}
+          </button>
+          {desktopStatus.running && !desktopStatus.killed && (
+            <button
+              className="btn btn-small desktop-stop-btn"
+              disabled={desktopBusy}
+              onClick={() => void emergencyStopDesktop()}
+              title="Emergency stop desktop controller (Ctrl+Alt+F12)"
+            >
+              STOP
+            </button>
+          )}
+        </div>
         <button
           className="btn btn-small context-button"
           onClick={() => setContextPreviewOpen(true)}

@@ -70,12 +70,17 @@ class PendingApproval(BaseModel):
     pending edit or the exact command of a pending execution).  It is plain
     JSON so the whole state round-trips through SQLite and the UI can
     restore a pending approval after a reload.
+
+    Phase 4: ``server_id`` and ``mcp_tool_name`` identify the MCP server
+    that provides the tool, so the approval card can label the request.
     """
 
     tool_call: ToolCall
     tier: int
     requested_at: str = Field(default_factory=utc_now)
     preview: dict[str, Any] | None = None
+    server_id: str | None = None
+    mcp_tool_name: str | None = None
 
 
 class AgentState(BaseModel):

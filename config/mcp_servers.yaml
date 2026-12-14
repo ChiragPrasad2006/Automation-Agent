@@ -1,0 +1,67 @@
+# Phase 4 — MCP server templates.
+#
+# Every server ships **disabled** so a fresh checkout never needs `npx`,
+# an API key or a network connection to boot the backend.
+#
+# SECURITY RULES
+# --------------
+# * Only *references* to environment variables are stored here
+#   (``env_refs`` / ``headers_env_refs``).  Never write a raw token, key or
+#   password into this file, into SQLite or into an API response.
+# * The resolved values are injected into the child process environment (or
+#   the HTTP headers) at connect time and are never echoed back to the UI,
+#   the logs, the tool schemas or the model context.
+# * ``default_tier`` is the formal permission tier applied to every tool of
+#   the server unless the tool is overridden in ``tool_overrides``:
+#     0 = Read      (auto-executed, no approval)
+#     1 = Modify    (approval required)
+#     2 = Execute   (approval required)
+#     3 = Sensitive (always requires explicit approval)
+
+servers:
+  # Read-only library documentation lookup.
+  - server_id: context7
+    name: Context7
+    transport: stdio
+    command: npx
+    args: ["-y", "@upstash/context7-mcp"]
+    env_refs: []
+    headers_env_refs: []
+    enabled: false
+    default_tier: 0
+
+  # Browser automation via the Playwright MCP server.
+  #
+  # SECURITY: arbitrary JavaScript evaluation stays DISABLED.  The flags
+  # below must never gain `--caps` / `--allow-unrestricted-file-access` /
+  # any code-execution option without an explicit security review.
+  - server_id: playwright
+    name: Playwright
+    transport: stdio
+    command: npx
+    args: ["-y", "@playwright/mcp@latest"]
+    env_refs: []
+    headers_env_refs: []
+    enabled: false
+    default_tier: 2
+
+  # GitHub server.  The token is read from the process environment at
+  # connect time; only the *name* of the variable is stored here.
+  - server_id: github
+    name: GitHub
+    transport: stdio
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-github"]
+    env_refs:
+      - GITHUB_PERSONAL_ACCESS_TOKEN
+    headers_env_refs: []
+    enabled: false
+    default_tier: 2
+    tool_overrides:
+      # Read-only GitHub tools can be lowered to Tier 0 (auto-execute).
+      # Mutating tools stay at the server default of Tier 2.
+      get_issue: { enabled: true, tier: 0 }
+      list_issues: { enabled: true, tier: 0 }
+      get_pull_request: { enabled: true, tier: 0 }
+      list_pull_requests: { enabled: true, tier: 0 }
+      search_repositories: { enabled: true, tier: 0 }

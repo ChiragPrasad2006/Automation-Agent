@@ -21,6 +21,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+if sys.platform == "win32":  # pragma: no cover - Windows-only import
+    from ctypes import wintypes
+
 logger = logging.getLogger(__name__)
 
 IS_WINDOWS = sys.platform == "win32"
@@ -437,3 +440,113 @@ def default_child_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
     if extra:
         env.update({str(k): str(v) for k, v in extra.items()})
     return env
+
+
+# ------------------------------------------------------------------ processes
+TH32CS_SNAPPROCESS = 0x00000002
+PROCESS_TERMINATE = 0x0001
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+PROCESS_SET_QUOTA = 0x0100
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+
+class PROCESSENTRY32(ctypes.Structure):
+    """One entry of a ToolHelp process snapshot."""
+
+    _fields_ = [
+        ("dwSize", ctypes.c_ulong),
+        ("cntUsage", ctypes.c_ulong),
+        ("th32ProcessID", ctypes.c_ulong),
+        ("th32DefaultHeapID", ctypes.c_void_p),
+        ("th32ModuleID", ctypes.c_ulong),
+        ("cntThreads", ctypes.c_ulong),
+        ("th32ParentProcessID", ctypes.c_ulong),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", ctypes.c_ulong),
+        ("szExeFile", ctypes.c_char * 260),
+    ]
+
+
+def list_child_pids(parent_pid: int) -> list[int]:
+    """The direct children of a process (Windows only).
+
+    Uses the ToolHelp snapshot API, which needs no external tool.  On a
+    non-Windows host an empty list is returned.
+    """
+    if not IS_WINDOWS:
+        return []
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snapshot or snapshot == INVALID_HANDLE_VALUE:
+            return []
+        try:
+            entry = PROCESSENTRY32()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32)
+            children: list[int] = []
+            if not kernel32.Process32First(snapshot, ctypes.byref(entry)):
+                return []
+            while True:
+                if int(entry.th32ParentProcessID) == int(parent_pid):
+                    children.append(int(entry.th32ProcessID))
+                if not kernel32.Process32Next(snapshot, ctypes.byref(entry)):
+                    break
+            return children
+        finally:
+            kernel32.CloseHandle(snapshot)
+    except Exception:  # noqa: BLE001 - the snapshot is best effort
+        return []
+
+
+def open_process_handle(pid: int) -> int:
+    """Open a process handle (Windows only).  Returns 0 when unavailable."""
+    if not IS_WINDOWS:
+        return 0
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [
+            wintypes.DWORD,
+            wintypes.BOOL,
+            wintypes.DWORD,
+        ]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        handle = kernel32.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA | PROCESS_TERMINATE,
+            False,
+            int(pid),
+        )
+        return int(handle) if handle else 0
+    except Exception:  # noqa: BLE001 - best effort
+        return 0
+
+
+def close_process_handle(handle: int) -> None:
+    """Close a process handle opened by :func:`open_process_handle`."""
+    if not handle or not IS_WINDOWS:
+        return
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001 - best effort
+        pass
+
+
+def assign_process_to_job(job: WindowsJobObject, pid: int) -> bool:
+    """Attach a process (by PID) to a job object.
+
+    Returns ``True`` when the process was attached.  The call is best
+    effort: a process that is already in a job, or a handle that cannot be
+    opened, simply returns ``False``.
+    """
+    handle = open_process_handle(pid)
+    if not handle:
+        return False
+    try:
+        job.assign(handle)
+        return True
+    except OSError:
+        return False
+    finally:
+        close_process_handle(handle)

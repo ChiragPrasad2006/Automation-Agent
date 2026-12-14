@@ -180,8 +180,16 @@ def test_run_state_endpoint_returns_serialized_state(client: TestClient) -> None
     json.dumps(state)
 
 
-def test_create_app_with_custom_settings_loads_custom_profiles(tmp_path) -> None:
+def test_create_app_with_custom_settings_loads_custom_profiles(tmp_path, monkeypatch) -> None:
     from backend.config import Settings
+
+    # Isolate the developer's real local-model paths.  ``Settings`` reads the
+    # repo ``.env`` file and ``load_profiles`` reads the process environment,
+    # so a developer who has a real llama-server / GGUF path configured would
+    # otherwise see this custom profile reported as ``configured`` and the
+    # test would fail for a reason that has nothing to do with the code.
+    monkeypatch.delenv("LLAMA_SERVER_PATH", raising=False)
+    monkeypatch.delenv("LOCAL_GGUF_PATH", raising=False)
 
     custom_yaml = tmp_path / "custom_models.yaml"
     custom_yaml.write_text(
@@ -200,6 +208,10 @@ profiles:
             AGENT_DB_PATH=tmp_path / "custom.db",
             AGENT_MODELS_CONFIG=custom_yaml,
             AGENT_DEFAULT_PROFILE="custom_local",
+            # Explicit empty values beat the .env file (init kwargs have the
+            # highest priority in pydantic-settings).
+            LLAMA_SERVER_PATH="",
+            LOCAL_GGUF_PATH="",
         )
     )
     with TestClient(app) as test_client:

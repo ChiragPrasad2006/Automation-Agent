@@ -7,7 +7,7 @@ from pathlib import Path
 
 import aiosqlite
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -102,6 +102,26 @@ CREATE TABLE IF NOT EXISTS checkpoints (
 );
 
 CREATE INDEX IF NOT EXISTS idx_checkpoints_project ON checkpoints(project_id, created_at);
+
+CREATE TABLE IF NOT EXISTS mcp_servers (
+    id           TEXT PRIMARY KEY,
+    server_id    TEXT NOT NULL UNIQUE,
+    name         TEXT NOT NULL DEFAULT '',
+    transport    TEXT NOT NULL DEFAULT 'stdio',
+    command      TEXT NOT NULL DEFAULT '',
+    args_json    TEXT NOT NULL DEFAULT '[]',
+    url          TEXT NOT NULL DEFAULT '',
+    env_refs_json TEXT NOT NULL DEFAULT '[]',
+    headers_env_refs_json TEXT NOT NULL DEFAULT '[]',
+    enabled      INTEGER NOT NULL DEFAULT 0,
+    default_tier INTEGER NOT NULL DEFAULT 2,
+    project_ids_json TEXT NOT NULL DEFAULT '[]',
+    tool_overrides_json TEXT NOT NULL DEFAULT '{}',
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_mcp_servers_enabled ON mcp_servers(enabled);
 """
 
 

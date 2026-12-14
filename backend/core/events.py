@@ -32,6 +32,10 @@ class EventType(str, Enum):
     CHECKPOINT_CREATED = "checkpoint.created"
     PACK_ENABLED = "pack.enabled"
     SKILL_LOADED = "skill.loaded"
+    # Phase 4 — the lifecycle of an MCP server (connect / disconnect / error).
+    MCP_SERVER_STATUS = "mcp.server_status"
+    # Phase 5 — isolated desktop controller lifecycle (stopped/starting/running/killed/error).
+    DESKTOP_STATUS = "desktop.status"
 
 
 class AgentEvent(BaseModel):

@@ -1,6 +1,6 @@
 """Manual verification: Windows Job Object kill-on-close behaviour.
 
-Run with:  .venv\\Scripts\\python.exe scripts\\verify_job_object.py
+Run with:  D:\\MLops\\.venv\\Scripts\\python.exe scripts\\verify_job_object.py
 """
 
 from __future__ import annotations

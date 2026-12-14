@@ -52,6 +52,12 @@ class ToolSpec:
     # enabled for the rest of the session, so the ``tools`` array sent to
     # the model stays constant (preserving the llama.cpp KV prefix cache).
     pack: str = "core"
+    # Phase 4 addition --------------------------------------------------
+    # Where the tool comes from.  ``"native"`` for the built-in tools,
+    # ``"mcp"`` for a tool discovered on an MCP server.
+    source: str = "native"
+    # The MCP server that provides the tool (``None`` for native tools).
+    server_id: str | None = None
 
     @property
     def effective_tier(self) -> int:
@@ -155,6 +161,8 @@ class ToolRegistry:
         permission_tier: int | None = None,
         preview: Callable[..., Awaitable[Any] | Any] | None = None,
         pack: str = "core",
+        source: str = "native",
+        server_id: str | None = None,
     ) -> ToolSpec:
         spec = ToolSpec(
             name=name,
@@ -166,6 +174,8 @@ class ToolRegistry:
             permission_tier=permission_tier,
             preview=preview,
             pack=pack or "core",
+            source=source or "native",
+            server_id=server_id,
         )
         self._tools[name] = spec
         return spec
@@ -229,6 +239,31 @@ class ToolRegistry:
     def requires_approval(self, name: str) -> bool:
         spec = self.get(name)
         return bool(spec and spec.requires_approval)
+
+    def unregister_server(self, server_id: str) -> list[str]:
+        """Remove every tool that belongs to the given MCP server.
+
+        Returns the names of the tools that were removed.  Used when an MCP
+        server disconnects so its tools cannot be dispatched any more.
+        """
+        target = str(server_id)
+        removed = [
+            name
+            for name, spec in self._tools.items()
+            if spec.source == "mcp" and spec.server_id == target
+        ]
+        for name in removed:
+            self._tools.pop(name, None)
+        return removed
+
+    def server_tools(self, server_id: str) -> list[ToolSpec]:
+        """Every registered tool of the given MCP server."""
+        target = str(server_id)
+        return [
+            spec
+            for spec in self.all()
+            if spec.source == "mcp" and spec.server_id == target
+        ]
 
     async def execute(
         self,

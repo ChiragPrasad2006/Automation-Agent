@@ -69,6 +69,9 @@ class Settings(BaseSettings):
     models_config: Path = Field(
         default=Path("config/models.yaml"), validation_alias="AGENT_MODELS_CONFIG"
     )
+    mcp_config: Path = Field(
+        default=Path("config/mcp_servers.yaml"), validation_alias="AGENT_MCP_CONFIG"
+    )
     default_profile: str = Field(
         default="qwen35_9b_q8_64k", validation_alias="AGENT_DEFAULT_PROFILE"
     )
@@ -89,6 +92,10 @@ class Settings(BaseSettings):
     circuit_breaker_threshold: int = Field(default=3, validation_alias="AGENT_CB_THRESHOLD")
     circuit_breaker_cooldown: int = Field(default=60, validation_alias="AGENT_CB_COOLDOWN")
 
+    desktop_enabled: bool = Field(default=False, validation_alias="AGENT_DESKTOP_ENABLED")
+    desktop_port: int = Field(default=8082, validation_alias="AGENT_DESKTOP_PORT")
+    desktop_dry_run: bool = Field(default=False, validation_alias="DESKTOP_DRY_RUN")
+
     def resolved_db_path(self) -> Path:
         path = self.db_path
         if not path.is_absolute():
@@ -100,6 +107,17 @@ class Settings(BaseSettings):
         if not path.is_absolute():
             path = REPO_ROOT / path
         return path
+
+    def resolved_mcp_config(self) -> Path:
+        """The path of the MCP server template file."""
+        path = self.mcp_config
+        if not path.is_absolute():
+            path = REPO_ROOT / path
+        return path
+
+    def resolved_mcp_config_path(self) -> Path:
+        """The path of the MCP server template file (alias)."""
+        return self.resolved_mcp_config()
 
 
 def _env(name: str) -> str:

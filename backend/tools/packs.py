@@ -14,7 +14,8 @@ prefix.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import threading
+from dataclasses import dataclass, field, replace
 from typing import Iterable
 
 PACK_CORE = "core"
@@ -22,6 +23,39 @@ PACK_GIT = "git"
 PACK_EXECUTION = "execution"
 PACK_FILE_OPS = "file_ops"
 PACK_META = "meta"
+PACK_DESKTOP = "desktop"
+
+DESKTOP_TOOL_NAMES: tuple[str, ...] = (
+    "desktop.list_windows",
+    "desktop.get_active_window",
+    "desktop.get_ui_elements",
+    "desktop.capture_screen",
+    "desktop.wait_for_state",
+    "desktop.focus_window",
+    "desktop.click_element",
+    "desktop.type_text",
+    "desktop.press_keys",
+    "desktop.click_mouse",
+    "desktop.move_mouse",
+    "desktop.scroll_mouse",
+    "desktop.drag_mouse",
+)
+
+DESKTOP_PRECLASSIFIER_KEYWORDS: tuple[str, ...] = (
+    "desktop",
+    "window",
+    "screenshot",
+    "screen",
+    "ui element",
+    "click",
+    "mouse",
+    "keyboard",
+    "type text",
+    "press key",
+)
+
+#: The prefix of every dynamically registered MCP capability pack.
+PACK_MCP_PREFIX = "mcp."
 
 
 @dataclass(frozen=True)
@@ -33,6 +67,10 @@ class CapabilityPack:
     tools: tuple[str, ...] = ()
     always_loaded: bool = False
     keywords: tuple[str, ...] = field(default=())
+    #: ``False`` for a dynamic pack whose server is currently disconnected.
+    #: The pack stays registered so the session's ``tools`` array does not
+    #: jitter, but it is not offered as a toggleable pack.
+    available: bool = True
 
     def to_dict(self, *, enabled: bool = False) -> dict[str, object]:
         """The API representation of a pack."""
@@ -43,6 +81,7 @@ class CapabilityPack:
             "always_loaded": self.always_loaded,
             "enabled": bool(enabled),
             "keywords": list(self.keywords),
+            "available": bool(self.available),
         }
 
 
@@ -133,20 +172,137 @@ PACK_BY_TOOL: dict[str, str] = {
     for tool_name in pack.tools
 }
 
+#: Dynamically registered packs (the MCP capability packs).  They live in
+#: their own registry so the static :data:`PACK_DEFINITIONS` stays exactly
+#: as it was in Phase 3 — the KV-cache prefix must not change because a
+#: server connected.  A dynamic pack is registered when its server connects
+#: and is only *marked unavailable* when it disconnects, so a session that
+#: already enabled it keeps a stable ``tools`` array.
+_DYNAMIC_PACKS: dict[str, CapabilityPack] = {}
+
+#: The reverse index of the dynamically registered packs.
+_DYNAMIC_PACK_BY_TOOL: dict[str, str] = {}
+
+#: Guards the dynamic registry against concurrent connect/disconnect calls.
+_DYNAMIC_LOCK = threading.RLock()
+
+#: The deterministic keyword hints that activate an ``mcp.<server_id>`` pack.
+#: The hint only fires while the server is connected, because the pack only
+#: exists while the server is connected.
+MCP_PRECLASSIFIER_HINTS: dict[str, tuple[str, ...]] = {
+    "playwright": ("playwright", "browse", "webpage"),
+    "github": ("github", "pull request", "issue"),
+    "context7": ("docs", "documentation"),
+}
+
+
+def mcp_pack_keywords(server_id: str) -> tuple[str, ...]:
+    """The pre-classifier keywords of an MCP server pack."""
+    return MCP_PRECLASSIFIER_HINTS.get(str(server_id), (str(server_id),))
+
+
+def desktop_pack(*, available: bool = True) -> CapabilityPack:
+    """Build the capability pack descriptor for the desktop control service."""
+    return CapabilityPack(
+        name=PACK_DESKTOP,
+        description=(
+            "Isolated Windows desktop inspection and UI automation "
+            "(available while the desktop controller is running)."
+        ),
+        tools=DESKTOP_TOOL_NAMES,
+        keywords=DESKTOP_PRECLASSIFIER_KEYWORDS,
+        available=available,
+    )
+
+
+def register_desktop_pack(*, available: bool = True) -> CapabilityPack:
+    """Publish or update the ``desktop`` pack in the dynamic pack registry."""
+    return register_dynamic_pack(desktop_pack(available=available))
+
+
+def register_dynamic_pack(pack: CapabilityPack) -> CapabilityPack:
+    """Register (or replace) a dynamic capability pack.
+
+    Used by the MCP manager to publish ``mcp.<server_id>`` packs so that
+    ``tools.list_packs`` and ``tools.enable_pack`` work with them exactly
+    like the static packs.
+    """
+    with _DYNAMIC_LOCK:
+        previous = _DYNAMIC_PACKS.get(pack.name)
+        if previous is not None:
+            for tool_name in previous.tools:
+                _DYNAMIC_PACK_BY_TOOL.pop(tool_name, None)
+        _DYNAMIC_PACKS[pack.name] = pack
+        for tool_name in pack.tools:
+            _DYNAMIC_PACK_BY_TOOL[tool_name] = pack.name
+    return pack
+
+
+def update_dynamic_pack_tools(name: str, tools: Iterable[str]) -> CapabilityPack | None:
+    """Replace the tools of a dynamic pack (keeping its metadata)."""
+    with _DYNAMIC_LOCK:
+        pack = _DYNAMIC_PACKS.get(str(name))
+        if pack is None:
+            return None
+        return register_dynamic_pack(replace(pack, tools=tuple(sorted(set(tools)))))
+
+
+def set_dynamic_pack_available(name: str, available: bool) -> CapabilityPack | None:
+    """Mark a dynamic pack as available (or unavailable).
+
+    A disconnected server keeps its pack entry so an already-enabled session
+    does not see its ``tools`` array jitter.
+    """
+    with _DYNAMIC_LOCK:
+        pack = _DYNAMIC_PACKS.get(str(name))
+        if pack is None:
+            return None
+        updated = replace(pack, available=bool(available))
+        _DYNAMIC_PACKS[pack.name] = updated
+        return updated
+
+
+def unregister_dynamic_pack(name: str) -> None:
+    """Remove a dynamic pack entirely (used when a server is deleted)."""
+    with _DYNAMIC_LOCK:
+        pack = _DYNAMIC_PACKS.pop(str(name), None)
+        if pack is None:
+            return
+        for tool_name in pack.tools:
+            _DYNAMIC_PACK_BY_TOOL.pop(tool_name, None)
+
+
+def dynamic_packs() -> dict[str, CapabilityPack]:
+    """A copy of the dynamic pack registry."""
+    with _DYNAMIC_LOCK:
+        return dict(_DYNAMIC_PACKS)
+
 
 def get_pack(name: str) -> CapabilityPack | None:
     """Return the pack with this name, or ``None`` when it is unknown."""
-    return PACK_DEFINITIONS.get(str(name).strip())
+    key = str(name).strip()
+    pack = PACK_DEFINITIONS.get(key)
+    if pack is not None:
+        return pack
+    with _DYNAMIC_LOCK:
+        return _DYNAMIC_PACKS.get(key)
 
 
 def list_packs() -> list[CapabilityPack]:
     """Every known pack, in a deterministic (name-sorted) order."""
-    return [PACK_DEFINITIONS[name] for name in sorted(PACK_DEFINITIONS)]
+    with _DYNAMIC_LOCK:
+        combined = {**PACK_DEFINITIONS, **_DYNAMIC_PACKS}
+    return [combined[name] for name in sorted(combined)]
 
 
 def pack_for_tool(tool_name: str) -> str:
     """The pack a tool belongs to (defaults to ``core``)."""
-    return PACK_BY_TOOL.get(str(tool_name), PACK_CORE)
+    name = str(tool_name)
+    with _DYNAMIC_LOCK:
+        dynamic = _DYNAMIC_PACK_BY_TOOL.get(name)
+    if dynamic is not None:
+        return dynamic
+    return PACK_BY_TOOL.get(name, PACK_CORE)
 
 
 def default_enabled_packs() -> list[str]:
@@ -159,10 +315,24 @@ def normalize_enabled_packs(packs: Iterable[str] | None) -> list[str]:
 
     The result is deterministic so the ``tools`` array never jitters between
     steps (a jittering array would invalidate the KV-cache prefix).
+
+    An ``mcp.<server_id>`` name is always kept, even when its server is not
+    connected right now: the pack is registered for the whole lifetime of
+    the server and is only *marked unavailable* on a disconnect.  Dropping
+    the name here would permanently lose a session-sticky pack after a
+    backend restart.
     """
     names = {str(pack).strip() for pack in (packs or []) if str(pack).strip()}
     names.update(ALWAYS_LOADED_PACKS)
-    known = [name for name in sorted(names) if name in PACK_DEFINITIONS]
+    with _DYNAMIC_LOCK:
+        known_names = set(PACK_DEFINITIONS) | set(_DYNAMIC_PACKS)
+    known = [
+        name
+        for name in sorted(names)
+        if name in known_names
+        or name.startswith(PACK_MCP_PREFIX)
+        or name == PACK_DESKTOP
+    ]
     return known
 
 
@@ -170,7 +340,7 @@ def tools_for_packs(packs: Iterable[str]) -> list[str]:
     """The tool names belonging to the given packs (sorted, de-duplicated)."""
     wanted = {str(pack) for pack in packs}
     names: set[str] = set()
-    for pack in PACK_DEFINITIONS.values():
+    for pack in list_packs():
         if pack.name in wanted:
             names.update(pack.tools)
     return sorted(names)
@@ -194,11 +364,17 @@ def classify_prompt(prompt: str) -> list[str]:
 
     Returns the packs whose keywords appear in the prompt.  This is a pure
     string rule — no LLM call, no network, fully reproducible.
+
+    An ``mcp.<server_id>`` pack is only matched while its server is
+    connected: the dynamic pack registry is empty otherwise, so the hint
+    can never activate a pack whose tools are not registered.
     """
     text = (prompt or "").lower()
     matched: list[str] = []
     for pack in list_packs():
         if pack.always_loaded:
+            continue
+        if not pack.available:
             continue
         if any(keyword in text for keyword in pack.keywords):
             matched.append(pack.name)
@@ -207,20 +383,33 @@ def classify_prompt(prompt: str) -> list[str]:
 
 __all__ = [
     "ALWAYS_LOADED_PACKS",
+    "DESKTOP_PRECLASSIFIER_KEYWORDS",
+    "DESKTOP_TOOL_NAMES",
+    "MCP_PRECLASSIFIER_HINTS",
     "PACK_BY_TOOL",
     "PACK_CORE",
     "PACK_DEFINITIONS",
+    "PACK_DESKTOP",
     "PACK_EXECUTION",
     "PACK_FILE_OPS",
     "PACK_GIT",
+    "PACK_MCP_PREFIX",
     "PACK_META",
     "CapabilityPack",
     "classify_prompt",
     "default_enabled_packs",
+    "desktop_pack",
+    "dynamic_packs",
     "enabled_pack_payload",
     "get_pack",
     "list_packs",
+    "mcp_pack_keywords",
     "normalize_enabled_packs",
     "pack_for_tool",
+    "register_desktop_pack",
+    "register_dynamic_pack",
+    "set_dynamic_pack_available",
     "tools_for_packs",
+    "unregister_dynamic_pack",
+    "update_dynamic_pack_tools",
 ]

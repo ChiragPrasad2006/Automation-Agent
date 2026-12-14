@@ -54,20 +54,17 @@ Run everything from the repository root.
 ```powershell
 cd C:\Users\Kmai1\Documents\GitHub\Automation-Agent
 
-# Create the isolated venv (any Python 3.10+ works)
-py -3.12 -m venv .venv
+# Activate the shared environment
+D:\MLops\.venv\Scripts\Activate.ps1
 
-# Activate it
-.\.venv\Scripts\Activate.ps1
-
-# Install dependencies
-pip install -r requirements.txt
+# Install or sync dependencies
+D:\MLops\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
 If `pip` resolves to a different interpreter, call the venv interpreter directly:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+D:\MLops\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
 ### 2.2 Configuration
@@ -107,8 +104,8 @@ cd ..
 ### 3.1 Backend
 
 ```powershell
-# From the repo root, with .venv activated
-.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+# From the repo root
+D:\MLops\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ```
 
 The server binds `127.0.0.1` only. On shutdown it terminates the supervised
@@ -128,8 +125,8 @@ Open <http://127.0.0.1:5173>.
 ```powershell
 # Window 1
 cd C:\Users\Kmai1\Documents\GitHub\Automation-Agent
-.\.venv\Scripts\Activate.ps1
-.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+D:\MLops\.venv\Scripts\Activate.ps1
+D:\MLops\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 
 # Window 2
 cd C:\Users\Kmai1\Documents\GitHub\Automation-Agent\frontend
@@ -411,8 +408,8 @@ Event types: `run.started`, `step.started`, `token.delta`, `tool.proposed`,
 ## 8. Tests and verification
 
 ```powershell
-# Unit + API suite (292 tests: 47 Phase 1 + 245 Phase 2)
-.\.venv\Scripts\python.exe -m pytest tests/ -q
+# Full pytest suite
+D:\MLops\.venv\Scripts\python.exe -m pytest tests/ -q
 
 # Frontend typecheck and production build
 cd frontend
@@ -420,22 +417,22 @@ npx tsc --noEmit
 npm run build
 
 # Lint (pyflakes rules)
-uvx ruff check backend/ tests/ scripts/ --select F,E9
+D:\MLops\.venv\Scripts\ruff.exe check backend/ desktop_controller/ tests/ scripts/ --select F,E9
 ```
 
 Extra scripts verify things the unit tests cannot cover on their own:
 
 ```powershell
 # Proves the Windows Job Object really kills the child process on close
-.\.venv\Scripts\python.exe scripts\verify_job_object.py
+D:\MLops\.venv\Scripts\python.exe scripts\verify_job_object.py
 
 # Drives a full run (tool -> approval pause -> approve -> completion) and
 # asserts the WebSocket event stream carries every expected event
-.\.venv\Scripts\python.exe scripts\verify_e2e_flow.py
+D:\MLops\.venv\Scripts\python.exe scripts\verify_e2e_flow.py
 
 # Exercises the Phase 2 REST surface: register a project, patch its settings,
 # list checkpoints and roll the working tree back
-.\.venv\Scripts\python.exe scripts\verify_phase2_api.py
+D:\MLops\.venv\Scripts\python.exe scripts\verify_phase2_api.py
 ```
 
 `scripts/run_dev_with_mock_provider.py` starts the backend with a scripted
@@ -543,10 +540,10 @@ is graded by assertions and pytest — never by the model's own report.
 
 ```powershell
 # Dry run: exercises the harness without llama-server.exe
-.\.venv\Scripts\python.exe scripts\benchmark_models.py --mock --output-dir data\benchmarks
+D:\MLops\.venv\Scripts\python.exe scripts\benchmark_models.py --mock --output-dir data\benchmarks
 
 # Compare the KV-cache profiles
-.\.venv\Scripts\python.exe scripts\benchmark_models.py `
+D:\MLops\.venv\Scripts\python.exe scripts\benchmark_models.py `
   --profiles qwen35_9b_q8_64k,qwen35_9b_hybrid_86k,qwen35_9b_hybrid_96k `
   --output-dir data\benchmarks
 ```
@@ -559,10 +556,139 @@ invalid tool calls, the retries, the TTFT, the tokens/second, the peak VRAM
 
 ---
 
-## 10. Phase 3 boundaries
+## 10. Phase 4 — the unified MCP ecosystem
+
+Phase 4 lets the agent use tools published by **MCP servers**.  A server's
+tools are registered in the *same* `ToolRegistry` the native tools use, so
+the orchestrator's core loop is unchanged — an MCP tool is validated,
+tiered, approved and dispatched exactly like a built-in one.
+
+### 10.1 Configuration
+
+The server templates live in `config/mcp_servers.yaml`.  Three starters ship
+with the project, all **disabled** so a fresh checkout never needs `npx` or
+an API key to boot:
+
+| server     | transport | command                              | default tier |
+|------------|-----------|--------------------------------------|--------------|
+| `context7` | stdio     | `npx -y @upstash/context7-mcp`       | 0 (Read)     |
+| `playwright` | stdio   | `npx -y @playwright/mcp@latest`       | 2 (Execute)  |
+| `github`   | stdio     | `npx -y @modelcontextprotocol/server-github` | 2 (Execute) |
+
+Enable a server by flipping `enabled: true` in the YAML, or through the
+**MCP Servers** panel in the UI (or `PATCH /api/mcp/servers/{id}`).  The
+YAML is the base; a configuration stored in SQLite overrides it field by
+field, so a shipped template can be changed without editing the file.
+
+The Playwright template deliberately carries **no** code-execution flags:
+arbitrary JavaScript evaluation in the page stays disabled.
+
+### 10.2 Secrets
+
+Only the *names* of environment variables are stored — never the values:
+
+```yaml
+env_refs:
+  - GITHUB_PERSONAL_ACCESS_TOKEN
+```
+
+The resolved value is read from the backend's environment at connect time
+and injected into the child process (or the HTTP header).  It never reaches
+the API response, the logs, the tool schemas or the model context; the UI
+only ever shows a masked reference.
+
+### 10.3 Permission tiers
+
+Every MCP tool inherits the server's `default_tier` and can be overridden
+per tool:
+
+```yaml
+tool_overrides:
+  get_issue: { enabled: true, tier: 0 }
+  list_issues: { enabled: true, tier: 0 }
+```
+
+| tier | name      | behaviour                                        |
+|------|-----------|--------------------------------------------------|
+| 0    | Read      | auto-executed                                    |
+| 1    | Modify    | approval required                                |
+| 2    | Execute   | approval required                                |
+| 3    | Sensitive | approval required, never auto-approvable         |
+
+The tiers are merged into the ordinary `PermissionManager`, so a project
+can raise a tool's tier, put it on the auto-approve list or deny it — an
+MCP tool is governed exactly like a native one.  A tool with tier ≥ 1 pauses
+the run in `WAITING_APPROVAL`; the approval card shows a `MCP: <server_id>`
+badge.
+
+### 10.4 Using the tools
+
+A connected server contributes a capability pack named `mcp.<server_id>`:
+
+* `tools.list_packs` shows it as a toggleable pack,
+* `tools.enable_pack("mcp.github")` pins it for the session,
+* the tools are then called by their namespaced name, e.g.
+  `mcp.github.list_issues`.
+
+Every MCP result is wrapped in an untrusted-data envelope:
+
+```json
+{"source": "mcp", "server": "github", "untrusted_external_data": true, "content": {...}}
+```
+
+The content is *data*, never an instruction — a page or an issue body that
+contains "ignore previous instructions" is reported, not obeyed.
+
+### 10.5 API
+
+| method   | path                                    | purpose                       |
+|----------|-----------------------------------------|-------------------------------|
+| `GET`    | `/api/mcp/servers`                      | list every server with status |
+| `POST`   | `/api/mcp/servers`                      | add a custom server           |
+| `PATCH`  | `/api/mcp/servers/{id}`                 | update config / tiers         |
+| `DELETE` | `/api/mcp/servers/{id}`                 | disconnect and delete         |
+| `POST`   | `/api/mcp/servers/{id}/connect`         | connect                       |
+| `POST`   | `/api/mcp/servers/{id}/disconnect`      | disconnect                    |
+| `POST`   | `/api/mcp/servers/{id}/reconnect`       | reconnect                     |
+| `GET`    | `/api/mcp/servers/{id}/tools`           | inspect the discovered tools  |
+
+### 10.6 Windows process safety
+
+A local `stdio` server is spawned with a **scrubbed environment** (the
+Windows base variables plus the referenced `env_refs` only — the raw
+`os.environ` is never inherited) and is attached to a Windows Job Object,
+so no orphan Node/Python process survives the backend exit.  The transport
+lives in a dedicated task, which keeps the MCP SDK's `anyio` task groups
+balanced across the HTTP handlers and the lifespan shutdown.
+
+---
+
+## 11. Phase 5 — isolated Windows desktop control service
+
+Phase 5 adds an out-of-process Windows UI automation service (`desktop_controller/`)
+supervised by `DesktopControllerManager` inside a `WindowsJobObject`:
+
+* **Off by default:** start/stop it from the **Desktop: Off / On** pill in the
+  header bar (or `POST /api/desktop/start` and `/api/desktop/stop`).
+* **Localhost IPC auth:** bound strictly to `127.0.0.1` with a per-boot random
+  bearer token (`DESKTOP_IPC_TOKEN`) passed via a scrubbed child environment.
+* **Emergency stop:** click the red **STOP** button in the header bar, press
+  `Ctrl+Alt+F12` globally on Windows, or call `POST /api/desktop/emergency-stop`
+  to trip the kill switch (`423 Locked`) and cancel active desktop runs until
+  explicitly reset via `POST /api/desktop/reset-kill-switch`.
+* **Semantic first, coordinate fallback:** `desktop.*` tools under
+  `PACK_DESKTOP` inspect windows and pruned UIA trees (Tier 0) and require user
+  approval with a `Desktop Action` preview before semantic clicks, typing,
+  hotkeys, or coordinate mouse actions (Tier 2).
+* **Dry-run testing:** set `DESKTOP_DRY_RUN=1` to run the deterministic
+  `DryRunDesktopDriver` without touching the real mouse or keyboard.
+
+---
+
+## 12. Phase 5 boundaries
 
 Deliberately **not** implemented yet — they belong to later phases:
-MCP servers, Playwright, Windows desktop automation, LangGraph, background
-schedulers and the Tauri Rust bindings. `AgentState` is the contract a future
+background job schedulers (APScheduler), LangGraph multi-agent graphs, LanceDB
+memory, and Tauri Rust bindings.  `AgentState` is the contract a future
 LangGraph graph will wrap, and `frontend/src/config/env.ts` centralises every
 URL so a Tauri sidecar can inject a dynamic port.

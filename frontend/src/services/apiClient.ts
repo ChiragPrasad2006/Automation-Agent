@@ -6,6 +6,13 @@ import type {
   Checkpoint,
   ChatMessage,
   ContextPreview,
+  DesktopStatus,
+  McpLifecycleResponse,
+  McpServer,
+  McpServerCreatePayload,
+  McpServerListResponse,
+  McpServerToolsResponse,
+  McpServerUpdatePayload,
   ModelProfile,
   PersistedAgentState,
   Project,
@@ -214,4 +221,63 @@ export const apiClient = {
 
   contextPreview: (sessionId: string) =>
     request<ContextPreview>(`/api/sessions/${sessionId}/context-preview`),
+
+  /* --------------------------------------------------------- Phase 4 */
+
+  listMcpServers: () => request<McpServerListResponse>('/api/mcp/servers'),
+
+  addMcpServer: (payload: McpServerCreatePayload) =>
+    request<McpServer>('/api/mcp/servers', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateMcpServer: (serverId: string, payload: McpServerUpdatePayload) =>
+    request<McpServer>(`/api/mcp/servers/${encodeURIComponent(serverId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteMcpServer: (serverId: string) =>
+    request<{ deleted: boolean; server_id: string }>(
+      `/api/mcp/servers/${encodeURIComponent(serverId)}`,
+      { method: 'DELETE' },
+    ),
+
+  connectMcpServer: (serverId: string) =>
+    request<McpLifecycleResponse>(
+      `/api/mcp/servers/${encodeURIComponent(serverId)}/connect`,
+      { method: 'POST' },
+    ),
+
+  disconnectMcpServer: (serverId: string) =>
+    request<McpLifecycleResponse>(
+      `/api/mcp/servers/${encodeURIComponent(serverId)}/disconnect`,
+      { method: 'POST' },
+    ),
+
+  reconnectMcpServer: (serverId: string) =>
+    request<McpLifecycleResponse>(
+      `/api/mcp/servers/${encodeURIComponent(serverId)}/reconnect`,
+      { method: 'POST' },
+    ),
+
+  listMcpTools: (serverId: string) =>
+    request<McpServerToolsResponse>(
+      `/api/mcp/servers/${encodeURIComponent(serverId)}/tools`,
+    ),
+
+  /* --------------------------------------------------------- Phase 5 */
+
+  getDesktopStatus: () => request<DesktopStatus>('/api/desktop/status'),
+
+  startDesktop: () => request<DesktopStatus>('/api/desktop/start', { method: 'POST' }),
+
+  stopDesktop: () => request<DesktopStatus>('/api/desktop/stop', { method: 'POST' }),
+
+  emergencyStopDesktop: () =>
+    request<DesktopStatus>('/api/desktop/emergency-stop', { method: 'POST' }),
+
+  resetDesktopKillSwitch: () =>
+    request<DesktopStatus>('/api/desktop/reset-kill-switch', { method: 'POST' }),
 }

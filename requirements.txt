@@ -8,5 +8,13 @@ openai>=1.50
 google-genai>=1.0
 pyyaml>=6.0
 nvidia-ml-py>=12.535
+mcp>=2.0
 pytest>=8.0,<9.0
 pytest-asyncio>=0.24
+
+# Phase 5 - isolated Windows desktop control service
+ruff>=0.17
+pywinauto>=0.6.9
+pyautogui>=0.9.54
+mss>=10.2
+pillow>=12.0

@@ -43,6 +43,34 @@ profiles:
     kv_cache: q8_0/q8_0
     fallbacks: []
 
+  - id: qwen35_9b_q8_86k
+    label: Qwen3.5 9B · Q8/Q8 · 86K
+    kind: llama
+    is_local: true
+    model_path_env: LOCAL_GGUF_PATH
+    server_path_env: LLAMA_SERVER_PATH
+    host_env: LLAMA_HOST
+    port_env: LLAMA_PORT
+    args:
+      - "-ngl"
+      - "99"
+      - "-c"
+      - "88064"
+      - "-fa"
+      - "on"
+      - "-ctk"
+      - "q8_0"
+      - "-ctv"
+      - "q8_0"
+      - "--jinja"
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "8081"
+    ctx_size: 88064
+    kv_cache: q8_0/q8_0
+    fallbacks: []
+
   - id: qwen35_9b_hybrid_86k
     label: Qwen3.5 9B · Q8/Q4 · 86K
     kind: llama
@@ -69,6 +97,34 @@ profiles:
       - "8081"
     ctx_size: 88064
     kv_cache: q8_0/q4_0
+    fallbacks: []
+
+  - id: qwen35_9b_q8_96k
+    label: Qwen3.5 9B · Q8/Q8 · 96K
+    kind: llama
+    is_local: true
+    model_path_env: LOCAL_GGUF_PATH
+    server_path_env: LLAMA_SERVER_PATH
+    host_env: LLAMA_HOST
+    port_env: LLAMA_PORT
+    args:
+      - "-ngl"
+      - "99"
+      - "-c"
+      - "98304"
+      - "-fa"
+      - "on"
+      - "-ctk"
+      - "q8_0"
+      - "-ctv"
+      - "q8_0"
+      - "--jinja"
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "8081"
+    ctx_size: 98304
+    kv_cache: q8_0/q8_0
     fallbacks: []
 
   - id: qwen35_9b_hybrid_96k

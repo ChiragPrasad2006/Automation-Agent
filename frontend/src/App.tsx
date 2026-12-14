@@ -3,6 +3,7 @@ import { ApprovalCard } from './components/ApprovalCard'
 import { ChatTimeline } from './components/ChatTimeline'
 import { ContextPreviewModal } from './components/ContextPreviewModal'
 import { HeaderBar } from './components/HeaderBar'
+import { McpPanel } from './components/McpPanel'
 import { ModelPanel } from './components/ModelPanel'
 import { Sidebar } from './components/Sidebar'
 import { SkillsPanel } from './components/SkillsPanel'
@@ -74,6 +75,8 @@ export default function App(): JSX.Element {
             </>
           ) : view === 'skills' ? (
             <SkillsPanel />
+          ) : view === 'mcp' ? (
+            <McpPanel />
           ) : (
             <ModelPanel />
           )}

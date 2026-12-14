@@ -10,6 +10,13 @@ import type {
   ChatMessage,
   Checkpoint,
   ContextPreview,
+  DesktopStateStatus,
+  DesktopStatus,
+  McpServer,
+  McpServerCreatePayload,
+  McpServerStatus,
+  McpServerUpdatePayload,
+  McpTool,
   ModelProfile,
   PersistedAgentState,
   Project,
@@ -27,9 +34,12 @@ interface PendingApproval {
   arguments: Record<string, unknown>
   tier: number
   preview?: ApprovalPreview | null
+  /** Phase 4 — set when the pending call is an MCP tool. */
+  serverId?: string | null
+  mcpToolName?: string | null
 }
 
-export type AppView = 'chat' | 'models' | 'skills'
+export type AppView = 'chat' | 'models' | 'skills' | 'mcp'
 
 interface AgentState {
   view: AppView
@@ -68,6 +78,15 @@ interface AgentState {
   contextPreviewOpen: boolean
   skillsBusy: boolean
 
+  // Phase 4 — the MCP servers
+  mcpServers: McpServer[]
+  mcpTools: Record<string, McpTool[]>
+  mcpBusy: boolean
+
+  // Phase 5 — isolated Windows desktop controller
+  desktopStatus: DesktopStatus
+  desktopBusy: boolean
+
   bootstrap: () => Promise<void>
   selectSession: (sessionId: string) => Promise<void>
   newSession: () => Promise<void>
@@ -91,6 +110,20 @@ interface AgentState {
   loadSkill: (skillName: string) => Promise<void>
   refreshContextPreview: () => Promise<void>
   setContextPreviewOpen: (open: boolean) => void
+
+  refreshMcpServers: () => Promise<void>
+  refreshMcpTools: (serverId: string) => Promise<void>
+  addMcpServer: (payload: McpServerCreatePayload) => Promise<void>
+  updateMcpServer: (serverId: string, payload: McpServerUpdatePayload) => Promise<void>
+  deleteMcpServer: (serverId: string) => Promise<void>
+  connectMcpServer: (serverId: string) => Promise<void>
+  disconnectMcpServer: (serverId: string) => Promise<void>
+  reconnectMcpServer: (serverId: string) => Promise<void>
+
+  refreshDesktopStatus: () => Promise<void>
+  toggleDesktop: () => Promise<void>
+  emergencyStopDesktop: () => Promise<void>
+  resetDesktopKillSwitch: () => Promise<void>
 }
 
 let wsClient: WsClient | null = null
@@ -279,6 +312,22 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   contextPreviewOpen: false,
   skillsBusy: false,
 
+  mcpServers: [],
+  mcpTools: {},
+  mcpBusy: false,
+
+  desktopStatus: {
+    status: 'stopped',
+    running: false,
+    killed: false,
+    pid: null,
+    port: 8082,
+    dry_run: false,
+    hotkey_active: false,
+    error: null,
+  },
+  desktopBusy: false,
+
   bootstrap: async () => {
     if (bootstrapPromise) return bootstrapPromise
     bootstrapPromise = (async () => {
@@ -304,6 +353,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       })
       void health
       await get().refreshVram()
+      void get().refreshDesktopStatus()
       if (vramTimer === null) {
         vramTimer = window.setInterval(() => void get().refreshVram(), 5000)
       }
@@ -353,6 +403,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
               arguments: sessionState.pending_approval.tool_call.arguments ?? {},
               tier: sessionState.pending_approval.tier,
               preview: sessionState.pending_approval.preview ?? null,
+              serverId: sessionState.pending_approval.server_id ?? null,
+              mcpToolName: sessionState.pending_approval.mcp_tool_name ?? null,
             }
           : null
       // Keep the active workspace in sync with the session's own project.
@@ -685,6 +737,162 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       void get().refreshContextPreview()
     }
   },
+
+  // ------------------------------------------------------------- Phase 4 MCP
+  refreshMcpServers: async () => {
+    try {
+      const payload = await apiClient.listMcpServers()
+      set({ mcpServers: payload.servers })
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    }
+  },
+
+  refreshMcpTools: async (serverId: string) => {
+    try {
+      const payload = await apiClient.listMcpTools(serverId)
+      set((state) => ({
+        mcpTools: { ...state.mcpTools, [serverId]: payload.tools },
+      }))
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    }
+  },
+
+  addMcpServer: async (payload: McpServerCreatePayload) => {
+    set({ mcpBusy: true, error: null })
+    try {
+      await apiClient.addMcpServer(payload)
+      await get().refreshMcpServers()
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ mcpBusy: false })
+    }
+  },
+
+  updateMcpServer: async (serverId: string, payload: McpServerUpdatePayload) => {
+    set({ mcpBusy: true, error: null })
+    try {
+      await apiClient.updateMcpServer(serverId, payload)
+      await get().refreshMcpServers()
+      await get().refreshMcpTools(serverId)
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ mcpBusy: false })
+    }
+  },
+
+  deleteMcpServer: async (serverId: string) => {
+    set({ mcpBusy: true, error: null })
+    try {
+      await apiClient.deleteMcpServer(serverId)
+      set((state) => {
+        const next = { ...state.mcpTools }
+        delete next[serverId]
+        return { mcpTools: next }
+      })
+      await get().refreshMcpServers()
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ mcpBusy: false })
+    }
+  },
+
+  connectMcpServer: async (serverId: string) => {
+    set({ mcpBusy: true, error: null })
+    try {
+      await apiClient.connectMcpServer(serverId)
+      await get().refreshMcpServers()
+      await get().refreshMcpTools(serverId)
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ mcpBusy: false })
+    }
+  },
+
+  disconnectMcpServer: async (serverId: string) => {
+    set({ mcpBusy: true, error: null })
+    try {
+      await apiClient.disconnectMcpServer(serverId)
+      await get().refreshMcpServers()
+      await get().refreshMcpTools(serverId)
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ mcpBusy: false })
+    }
+  },
+
+  reconnectMcpServer: async (serverId: string) => {
+    set({ mcpBusy: true, error: null })
+    try {
+      await apiClient.reconnectMcpServer(serverId)
+      await get().refreshMcpServers()
+      await get().refreshMcpTools(serverId)
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ mcpBusy: false })
+    }
+  },
+
+  // ------------------------------------------------------- Phase 5 Desktop
+  refreshDesktopStatus: async () => {
+    try {
+      const desktopStatus = await apiClient.getDesktopStatus()
+      set({ desktopStatus })
+    } catch {
+      /* backend offline or endpoint unavailable */
+    }
+  },
+
+  toggleDesktop: async () => {
+    if (get().desktopBusy) return
+    set({ desktopBusy: true, error: null })
+    try {
+      const current = get().desktopStatus
+      const next = current.killed
+        ? await apiClient.resetDesktopKillSwitch()
+        : current.running
+          ? await apiClient.stopDesktop()
+          : await apiClient.startDesktop()
+      set({ desktopStatus: next })
+      await get().refreshDiscovery()
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ desktopBusy: false })
+    }
+  },
+
+  emergencyStopDesktop: async () => {
+    set({ desktopBusy: true, error: null })
+    try {
+      const desktopStatus = await apiClient.emergencyStopDesktop()
+      set({ desktopStatus })
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ desktopBusy: false })
+    }
+  },
+
+  resetDesktopKillSwitch: async () => {
+    if (get().desktopBusy) return
+    set({ desktopBusy: true, error: null })
+    try {
+      const desktopStatus = await apiClient.resetDesktopKillSwitch()
+      set({ desktopStatus })
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ desktopBusy: false })
+    }
+  },
 }))
 
 function connectWs(sessionId: string, set: SetState, get: GetState): void {
@@ -784,6 +992,8 @@ function handleEvent(event: AgentEvent, set: SetState, get: GetState): void {
           arguments: toolCall.arguments ?? {},
           tier: (payload.tier as number) ?? 2,
           preview: (payload.preview as ApprovalPreview | undefined) ?? null,
+          serverId: (payload.server_id as string | undefined) ?? null,
+          mcpToolName: (payload.mcp_tool_name as string | undefined) ?? null,
         },
         runStatus: 'WAITING_APPROVAL',
       }))
@@ -888,6 +1098,41 @@ function handleEvent(event: AgentEvent, set: SetState, get: GetState): void {
           content: `Skill loaded: ${skillName}`,
           toolCards: [],
         }),
+      }))
+      break
+    }
+    case 'mcp.server_status': {
+      const payload = event.payload ?? {}
+      const serverId = (payload.server_id as string) ?? ''
+      const status = (payload.status as McpServerStatus) ?? 'disconnected'
+      set((state) => ({
+        mcpServers: state.mcpServers.map((server) =>
+          server.server_id === serverId
+            ? {
+                ...server,
+                status,
+                last_error: (payload.last_error as string) ?? server.last_error,
+                connected_at: (payload.connected_at as string) ?? server.connected_at,
+                tool_count: (payload.tool_count as number) ?? server.tool_count,
+              }
+            : server,
+        ),
+      }))
+      break
+    }
+    case 'desktop.status': {
+      const payload = event.payload ?? {}
+      set((state) => ({
+        desktopStatus: {
+          status: (payload.status as DesktopStateStatus) ?? state.desktopStatus.status,
+          running: Boolean(payload.running),
+          killed: Boolean(payload.killed),
+          pid: (payload.pid as number | null) ?? null,
+          port: (payload.port as number) ?? state.desktopStatus.port,
+          dry_run: Boolean(payload.dry_run),
+          hotkey_active: Boolean(payload.hotkey_active),
+          error: (payload.error as string | null) ?? null,
+        },
       }))
       break
     }

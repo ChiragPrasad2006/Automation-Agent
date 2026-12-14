@@ -245,3 +245,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# graphify knowledge-graph output — never commit, and do not regenerate
+# (it is large and the project does not use it).
+graphify-out/

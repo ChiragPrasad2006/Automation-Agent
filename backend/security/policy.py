@@ -87,6 +87,20 @@ DEFAULT_TOOL_TIERS: dict[str, int] = {
     # Tier 3 — sensitive
     "filesystem.delete_file": TIER_SENSITIVE,
     "filesystem.move_file": TIER_SENSITIVE,
+    # Phase 5 — Windows desktop control (Tier 0 inspect, Tier 2 mutating actions)
+    "desktop.list_windows": TIER_READ,
+    "desktop.get_active_window": TIER_READ,
+    "desktop.get_ui_elements": TIER_READ,
+    "desktop.capture_screen": TIER_READ,
+    "desktop.wait_for_state": TIER_READ,
+    "desktop.focus_window": TIER_EXECUTE,
+    "desktop.click_element": TIER_EXECUTE,
+    "desktop.type_text": TIER_EXECUTE,
+    "desktop.press_keys": TIER_EXECUTE,
+    "desktop.click_mouse": TIER_EXECUTE,
+    "desktop.move_mouse": TIER_EXECUTE,
+    "desktop.scroll_mouse": TIER_EXECUTE,
+    "desktop.drag_mouse": TIER_EXECUTE,
 }
 
 # Phase 1 tools keep their original behaviour.
@@ -105,6 +119,59 @@ TIER_FLOORS: dict[str, int] = {
 # Tier 3 can never be auto-approved, whatever a project asks for.
 NON_AUTO_APPROVABLE_TIERS: frozenset[int] = frozenset({TIER_SENSITIVE})
 
+#: The prefix of every namespaced MCP tool name (``mcp.<server_id>.<tool>``).
+MCP_TOOL_PREFIX = "mcp."
+
+#: The prefix of every desktop control tool (``desktop.<tool>``).
+DESKTOP_TOOL_PREFIX = "desktop."
+
+
+class McpTierRegistry:
+    """The live per-tool tiers contributed by the connected MCP servers.
+
+    The registry is filled by the MCP manager when a server connects and
+    emptied when it disconnects.  A :class:`PermissionManager` merges the
+    registry into its base tiers, so an MCP tool is governed by exactly the
+    same rules as a native tool: the project can raise its tier, put it on
+    the auto-approve list or deny it outright.
+    """
+
+    def __init__(self) -> None:
+        self._tiers: dict[str, int] = {}
+        self._servers: dict[str, set[str]] = {}
+
+    def set_server_tiers(self, server_id: str, tiers: Mapping[str, int]) -> None:
+        """Replace the tiers of one server."""
+        key = str(server_id)
+        self.clear_server(key)
+        owned = {str(name): int(tier) for name, tier in dict(tiers).items()}
+        self._tiers.update(owned)
+        self._servers[key] = set(owned)
+
+    def clear_server(self, server_id: str) -> None:
+        """Forget the tiers of one server."""
+        key = str(server_id)
+        for name in self._servers.pop(key, set()):
+            self._tiers.pop(name, None)
+
+    def tiers(self) -> dict[str, int]:
+        """A copy of every known MCP tool tier."""
+        return dict(self._tiers)
+
+    def clear(self) -> None:
+        """Forget every server."""
+        self._tiers.clear()
+        self._servers.clear()
+
+
+#: The process-wide MCP tier registry used by the default manager.
+_MCP_TIER_REGISTRY = McpTierRegistry()
+
+
+def get_mcp_tier_registry() -> McpTierRegistry:
+    """The shared MCP tier registry."""
+    return _MCP_TIER_REGISTRY
+
 
 @dataclass
 class PermissionPolicy:
@@ -115,7 +182,17 @@ class PermissionPolicy:
     denied: set[str] = field(default_factory=set)
 
     def tier_of(self, tool_name: str) -> int:
-        return self.tool_tiers.get(tool_name, TIER_READ)
+        name = str(tool_name)
+        if name in self.tool_tiers:
+            return self.tool_tiers[name]
+        if name.startswith(MCP_TOOL_PREFIX):
+            # An MCP tool that is not in the map is unknown to the policy;
+            # it must not silently become a Tier 0 (auto-execute) tool.
+            return TIER_EXECUTE
+        if name.startswith(DESKTOP_TOOL_PREFIX):
+            # Any unknown desktop tool defaults to Execute approval, never Tier 0.
+            return TIER_EXECUTE
+        return TIER_READ
 
     def tier_name(self, tool_name: str) -> str:
         return TIER_NAMES.get(self.tier_of(tool_name), "Read")
@@ -175,6 +252,7 @@ class PermissionManager:
         *,
         tool_tiers: Mapping[str, int] | None = None,
         project_overrides: Mapping[str, Any] | None = None,
+        mcp_registry: McpTierRegistry | None = None,
     ) -> None:
         self.base_tiers: dict[str, int] = {
             **PHASE1_TOOL_TIERS,
@@ -182,11 +260,19 @@ class PermissionManager:
             **dict(tool_tiers or {}),
         }
         self.project_overrides = dict(project_overrides or {})
+        # Phase 4 — the live MCP tiers.  They are merged *below* the
+        # project overrides, so a project can still raise, auto-approve or
+        # deny an MCP tool exactly like a native one.
+        self.mcp_registry = (
+            mcp_registry if mcp_registry is not None else get_mcp_tier_registry()
+        )
 
     # ------------------------------------------------------------------ resolve
     def resolve(self) -> PermissionPolicy:
         """Merge the base tiers with the persisted project overrides."""
-        policy = PermissionPolicy(tool_tiers=dict(self.base_tiers))
+        policy = PermissionPolicy(
+            tool_tiers={**self.base_tiers, **self.mcp_registry.tiers()}
+        )
 
         tiers_override = self.project_overrides.get("tool_tiers") or {}
         for name, tier in tiers_override.items():
@@ -246,4 +332,11 @@ class PermissionManager:
 
 def known_tool_names(extra: Iterable[str] = ()) -> list[str]:
     """Every tool name the permission manager knows about."""
-    return sorted({*DEFAULT_TOOL_TIERS, *PHASE1_TOOL_TIERS, *extra})
+    return sorted(
+        {
+            *DEFAULT_TOOL_TIERS,
+            *PHASE1_TOOL_TIERS,
+            *get_mcp_tier_registry().tiers(),
+            *extra,
+        }
+    )

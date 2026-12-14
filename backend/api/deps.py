@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 
 from backend.config import Settings
 from backend.core.events import EventBus
 from backend.core.orchestrator import Orchestrator
+from backend.desktop.manager import DesktopControllerManager
+from backend.mcp.manager import McpManager
 from backend.providers.gateway import ModelGateway, ProviderRouter, VramTelemetry
 from backend.providers.llama_manager import LlamaServerManager
 from backend.skills.manager import SkillManager
@@ -56,4 +58,24 @@ def get_skill_manager(request: Request) -> SkillManager:
     if manager is None:
         manager = get_default_skill_manager()
         request.app.state.skill_manager = manager
+    return manager
+
+
+def get_mcp_manager(request: Request) -> McpManager:
+    """The MCP lifecycle manager of the running backend."""
+    manager = getattr(request.app.state, "mcp_manager", None)
+    if manager is None:
+        raise HTTPException(
+            status_code=503, detail="The MCP subsystem is not initialised"
+        )
+    return manager
+
+
+def get_desktop_manager(request: Request) -> DesktopControllerManager:
+    """The supervised desktop controller manager of the running backend."""
+    manager = getattr(request.app.state, "desktop_manager", None)
+    if manager is None:
+        raise HTTPException(
+            status_code=503, detail="The desktop controller subsystem is not initialised"
+        )
     return manager
