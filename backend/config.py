@@ -90,6 +90,31 @@ class Settings(BaseSettings):
     dsh_api_key: str = Field(default="", validation_alias="DSH_API_KEY")
     dsh_model: str = Field(default="deepseek-v4.1-flash", validation_alias="DSH_MODEL")
 
+    ollama_api_url: str = Field(
+        default="http://127.0.0.1:11434/v1", validation_alias="OLLAMA_API_URL"
+    )
+    ollama_api_key: str = Field(default="ollama", validation_alias="OLLAMA_API_KEY")
+    ollama_model: str = Field(default="qwen3.5:9b", validation_alias="OLLAMA_MODEL")
+
+    ofm_api_url: str = Field(
+        default="http://127.0.0.1:18900/v1", validation_alias="OFM_API_URL"
+    )
+    ofm_api_key: str = Field(default="", validation_alias="OFM_API_KEY")
+    ofm_deepseek_model: str = Field(
+        default="deepseek-v4.1-flash", validation_alias="OFM_DEEPSEEK_MODEL"
+    )
+    ofm_hy4_model: str = Field(
+        default="tencent/hy4-flash", validation_alias="OFM_HY4_MODEL"
+    )
+
+    nvidia_nim_api_url: str = Field(
+        default="https://integrate.api.nvidia.com/v1", validation_alias="NVIDIA_NIM_API_URL"
+    )
+    nvidia_nim_api_key: str = Field(default="", validation_alias="NVIDIA_NIM_API_KEY")
+    nvidia_nim_model: str = Field(
+        default="minimaxai/minimax-m3.1-flash", validation_alias="NVIDIA_NIM_MODEL"
+    )
+
     gemini_api_key: str = Field(default="", validation_alias="GEMINI_API_KEY")
     gemini_model: str = Field(default="gemini-2.5-flash", validation_alias="GEMINI_MODEL")
 
@@ -140,6 +165,32 @@ def _resolve(path_value: str) -> str:
     return str(Path(path_value).expanduser())
 
 
+_ENV_SETTING_MAP: dict[str, str] = {
+    "DSH_API_BASE_URL": "dsh_api_base_url",
+    "DSH_API_KEY": "dsh_api_key",
+    "DSH_MODEL": "dsh_model",
+    "OLLAMA_API_URL": "ollama_api_url",
+    "OLLAMA_API_KEY": "ollama_api_key",
+    "OLLAMA_MODEL": "ollama_model",
+    "OFM_API_URL": "ofm_api_url",
+    "OFM_API_KEY": "ofm_api_key",
+    "OFM_DEEPSEEK_MODEL": "ofm_deepseek_model",
+    "OFM_HY4_MODEL": "ofm_hy4_model",
+    "NVIDIA_NIM_API_URL": "nvidia_nim_api_url",
+    "NVIDIA_NIM_API_KEY": "nvidia_nim_api_key",
+    "NVIDIA_NIM_MODEL": "nvidia_nim_model",
+    "GEMINI_API_KEY": "gemini_api_key",
+    "GEMINI_MODEL": "gemini_model",
+}
+
+
+def _setting_for_env(settings: Settings, env_name: str) -> str:
+    attr = _ENV_SETTING_MAP.get(env_name)
+    if not attr:
+        return ""
+    return str(getattr(settings, attr, "") or "").strip()
+
+
 def load_profiles(settings: Settings) -> dict[str, ModelProfile]:
     """Load config/models.yaml and resolve environment-backed fields."""
     config_path = settings.resolved_models_config()
@@ -175,14 +226,31 @@ def load_profiles(settings: Settings) -> dict[str, ModelProfile]:
                 or settings.llama_server_path
             )
         elif kind is ProfileKind.OPENAI_COMPAT:
-            base_url = _env(str(entry.get("base_url_env") or "")) or settings.dsh_api_base_url
+            base_url_env = str(entry.get("base_url_env") or "")
             api_key_env = str(entry.get("api_key_env") or "DSH_API_KEY")
-            api_key = _env(api_key_env) or settings.dsh_api_key
-            model = _env(str(entry.get("model_env") or "")) or model or settings.dsh_model
+            model_env = str(entry.get("model_env") or "")
+            base_url = (
+                _env(base_url_env)
+                or _setting_for_env(settings, base_url_env)
+                or str(entry.get("base_url") or "")
+                or (settings.dsh_api_base_url if not base_url_env else "")
+            )
+            api_key = (
+                _env(api_key_env)
+                or _setting_for_env(settings, api_key_env)
+                or str(entry.get("api_key") or "")
+            )
+            model = (
+                _env(model_env)
+                or _setting_for_env(settings, model_env)
+                or model
+                or (settings.dsh_model if not model_env else "")
+            )
         else:
             api_key_env = str(entry.get("api_key_env") or "GEMINI_API_KEY")
-            api_key = _env(api_key_env) or settings.gemini_api_key
-            model = _env(str(entry.get("model_env") or "")) or model or settings.gemini_model
+            model_env = str(entry.get("model_env") or "")
+            api_key = _env(api_key_env) or _setting_for_env(settings, api_key_env) or settings.gemini_api_key
+            model = _env(model_env) or _setting_for_env(settings, model_env) or model or settings.gemini_model
 
         host = _env(str(entry.get("host_env") or "")) or settings.llama_host
         port = settings.llama_port

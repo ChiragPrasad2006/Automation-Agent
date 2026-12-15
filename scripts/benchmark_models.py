@@ -1,7 +1,7 @@
 """Local model benchmark harness.
 
-Compares the local llama.cpp profiles (``q8_0/q8_0`` vs ``q8_0/q4_0`` at
-64K / 86K / 96K) on ten realistic coding/agent tasks.
+Compares model profiles (local ``llama.cpp`` ``q8_0/q8_0`` at 64K / 86K / 96K,
+Ollama, or cloud OpenAI-compatible profiles) on ten realistic coding/agent tasks.
 
 Every task runs against an **isolated** copy of its fixture: the harness
 copies ``benchmarks/fixtures/<fixture>`` into a fresh temporary directory for
@@ -13,7 +13,7 @@ self-report.
 
 Usage::
 
-    python scripts/benchmark_models.py --profiles qwen35_9b_q8_64k,qwen35_9b_hybrid_86k
+    python scripts/benchmark_models.py --profiles qwen35_9b_q8_64k,qwen35_9b_q8_86k
     python scripts/benchmark_models.py --mock --output-dir data/benchmarks
 
 ``--mock`` replaces the model with a scripted provider, so the harness itself
@@ -46,6 +46,7 @@ from backend.core.context_builder import (  # noqa: E402
     DEFAULT_CONTEXT_LENGTH,
     ContextBuilder,
     estimate_messages_tokens,
+    estimate_tokens,
     estimate_tool_schema_tokens,
 )
 from backend.core.state import ChatMessage, ToolCall  # noqa: E402
@@ -58,11 +59,13 @@ from backend.providers.base import (  # noqa: E402
 from backend.security.policy import PermissionManager  # noqa: E402
 from backend.skills.manager import get_skill_manager  # noqa: E402
 from backend.tools.builtin_phase1 import register_builtin_tools  # noqa: E402
+from backend.tools.code_intel import register_code_intel_tools  # noqa: E402
 from backend.tools.context import build_context  # noqa: E402
 from backend.tools.discovery import register_discovery_tools  # noqa: E402
 from backend.tools.packs import classify_prompt, normalize_enabled_packs  # noqa: E402
 from backend.tools.phase2 import register_phase2_tools  # noqa: E402
 from backend.tools.registry import ToolRegistry  # noqa: E402
+from backend.tools.web_tools import register_web_tools  # noqa: E402
 
 DEFAULT_TASKS_PATH = REPO_ROOT / "benchmarks" / "tasks.yaml"
 FIXTURES_ROOT = REPO_ROOT / "benchmarks" / "fixtures"
@@ -223,11 +226,13 @@ class MockProvider(ModelProvider):
 
 
 def build_registry() -> ToolRegistry:
-    """The registry the benchmark drives (Phase 1 + Phase 2 + discovery)."""
+    """The registry the benchmark drives (Phase 1 + Phase 2 + discovery + Phase 8)."""
     registry = ToolRegistry()
     register_builtin_tools(registry)
     register_phase2_tools(registry)
     register_discovery_tools(registry)
+    register_code_intel_tools(registry)
+    register_web_tools(registry)
     return registry
 
 
@@ -351,7 +356,9 @@ async def run_task(
     retries = 0
     seen_calls: set[tuple[str, str]] = set()
     ttft_ms: float | None = None
-    elapsed_ms = 0.0
+    total_gen_ms = 0.0
+    total_prompt_tokens = 0
+    total_completion_tokens = 0
     answer = ""
     estimated_prompt_tokens = 0
 
@@ -371,6 +378,8 @@ async def run_task(
         started = time.perf_counter()
         text_parts: list[str] = []
         calls: list[ToolCall] = []
+        turn_prompt_tokens: int | None = None
+        turn_completion_tokens: int | None = None
         async for delta in provider.stream_chat(request):
             if delta.type is DeltaType.TEXT:
                 if ttft_ms is None:
@@ -378,9 +387,30 @@ async def run_task(
                 text_parts.append(delta.text)
             elif delta.type is DeltaType.TOOL_CALL and delta.tool_call is not None:
                 calls.append(delta.tool_call)
-        elapsed_ms += (time.perf_counter() - started) * 1000
+            elif delta.type is DeltaType.DONE:
+                if delta.prompt_tokens is not None:
+                    turn_prompt_tokens = int(delta.prompt_tokens)
+                if delta.completion_tokens is not None:
+                    turn_completion_tokens = int(delta.completion_tokens)
+        total_gen_ms += (time.perf_counter() - started) * 1000
+        turn_text = "".join(text_parts)
         if text_parts:
-            answer = "".join(text_parts)
+            answer = turn_text
+        if turn_prompt_tokens is not None:
+            total_prompt_tokens += turn_prompt_tokens
+        if turn_completion_tokens is not None:
+            total_completion_tokens += turn_completion_tokens
+        else:
+            # Fallback to chars / 3.8 only when the provider omits usage telemetry.
+            fallback_chars = len(turn_text)
+            if not fallback_chars and calls:
+                fallback_chars = sum(
+                    len(call.name) + len(json.dumps(call.arguments or {}, default=str))
+                    for call in calls
+                )
+            total_completion_tokens += (
+                estimate_tokens("x" * fallback_chars) if fallback_chars else 0
+            )
         if not calls:
             break
 
@@ -447,9 +477,10 @@ async def run_task(
         enabled_packs=enabled_packs,
         loaded_skills=loaded_skills,
     )
-    generated_tokens = max(1, len(answer.split()))
     tokens_per_sec = (
-        round((generated_tokens / (elapsed_ms / 1000)), 2) if elapsed_ms > 0 else 0.0
+        round((total_completion_tokens / (total_gen_ms / 1000)), 2)
+        if total_gen_ms > 0
+        else 0.0
     )
     return {
         "task_id": task.id,
@@ -461,6 +492,9 @@ async def run_task(
         "invalid_tool_calls": invalid_tool_calls,
         "retries": retries,
         "ttft_ms": ttft_ms or 0.0,
+        "gen_ms": round(total_gen_ms, 3),
+        "completion_tokens": total_completion_tokens,
+        "prompt_tokens": total_prompt_tokens,
         "tokens_per_sec": tokens_per_sec,
         "estimated_prompt_tokens": estimated_prompt_tokens,
         "peak_vram_mb": peak_vram_mb(),
@@ -558,6 +592,13 @@ def _summarise(
         total = len(rows) or 1
         ttft = [row["ttft_ms"] for row in rows if row["ttft_ms"]]
         speed = [row["tokens_per_sec"] for row in rows if row["tokens_per_sec"]]
+        total_comp_tokens = sum(int(row.get("completion_tokens") or 0) for row in rows)
+        total_gen_ms = sum(float(row.get("gen_ms") or 0.0) for row in rows)
+        avg_tok_per_sec = (
+            round(total_comp_tokens / (total_gen_ms / 1000), 2)
+            if total_gen_ms > 0
+            else (round(sum(speed) / len(speed), 2) if speed else 0.0)
+        )
         vram = [row["peak_vram_mb"] for row in rows if row["peak_vram_mb"]]
         summary.append(
             {
@@ -568,7 +609,7 @@ def _summarise(
                 "invalid_tool_calls": sum(row["invalid_tool_calls"] for row in rows),
                 "retries": sum(row["retries"] for row in rows),
                 "avg_ttft_ms": round(sum(ttft) / len(ttft), 2) if ttft else 0.0,
-                "avg_tokens_per_sec": round(sum(speed) / len(speed), 2) if speed else 0.0,
+                "avg_tokens_per_sec": avg_tok_per_sec,
                 "peak_vram_mb": max(vram) if vram else 0.0,
                 "estimated_prompt_tokens": sum(
                     row["estimated_prompt_tokens"] for row in rows
@@ -666,7 +707,7 @@ async def _open_live_provider(
         raise KeyError(f"Unknown model profile: {profile_id}")
 
     manager = LlamaServerManager(log_dir=settings.resolved_db_path().parent / "logs")
-    if profile.is_local:
+    if profile.kind.value == "llama":
         status = await manager.start(profile)
         if status.health != "running":
             await manager.stop()
@@ -693,7 +734,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--profiles",
-        default="qwen35_9b_q8_64k,qwen35_9b_hybrid_86k",
+        default="qwen35_9b_q8_64k,qwen35_9b_q8_86k",
         help="Comma separated list of model profile ids.",
     )
     parser.add_argument(

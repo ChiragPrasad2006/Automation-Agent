@@ -25,6 +25,7 @@ PACK_FILE_OPS = "file_ops"
 PACK_META = "meta"
 PACK_DESKTOP = "desktop"
 PACK_AUTOMATION = "automation"
+PACK_WEB = "web"
 
 #: The Phase 6 automation tools.
 AUTOMATION_TOOL_NAMES: tuple[str, ...] = (
@@ -146,6 +147,10 @@ PACK_DEFINITIONS: dict[str, CapabilityPack] = {
             # Phase 7 — the durable project memory.
             "memory.list_facts",
             "memory.propose_fact",
+            # Phase 8 — Tree-sitter symbol intelligence.
+            "code.list_outline",
+            "code.find_symbol",
+            "code.find_references",
         ),
         always_loaded=True,
     ),
@@ -183,6 +188,21 @@ PACK_DEFINITIONS: dict[str, CapabilityPack] = {
             "filesystem.move_file",
         ),
         keywords=("delete", "remove", "move", "rename"),
+    ),
+    PACK_WEB: CapabilityPack(
+        name=PACK_WEB,
+        description="Native web search and SSRF-guarded URL text extraction.",
+        tools=(
+            "web.search",
+            "web.fetch",
+        ),
+        keywords=(
+            "search the web",
+            "look up online",
+            "fetch url",
+            "http://",
+            "https://",
+        ),
     ),
     PACK_META: CapabilityPack(
         name=PACK_META,
@@ -485,6 +505,7 @@ __all__ = [
     "PACK_GIT",
     "PACK_MCP_PREFIX",
     "PACK_META",
+    "PACK_WEB",
     "CapabilityPack",
     "automation_pack",
     "classify_prompt",

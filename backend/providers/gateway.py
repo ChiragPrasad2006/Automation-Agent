@@ -121,7 +121,7 @@ class ProviderRouter:
                 base_url=profile.openai_base_url,
                 api_key=self.resolve_api_key(profile),
                 model=profile.model,
-                is_local=False,
+                is_local=profile.is_local,
             )
         self._providers[profile.id] = provider
         return provider

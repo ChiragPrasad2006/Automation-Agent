@@ -249,3 +249,10 @@ __marimo__/
 # graphify knowledge-graph output — never commit, and do not regenerate
 # (it is large and the project does not use it).
 graphify-out/
+
+# Phase 6–8 worktrees, benchmark sandboxes, Tauri build outputs, and OS metadata
+.agent_worktrees/
+benchmarks/workdirs/
+src-tauri/target/
+.DS_Store
+Thumbs.db

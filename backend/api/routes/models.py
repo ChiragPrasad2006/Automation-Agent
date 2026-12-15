@@ -22,6 +22,7 @@ class SwitchRequest(BaseModel):
 def _describe(profile: Any, gateway: ModelGateway, manager: LlamaServerManager) -> dict[str, Any]:
     status = manager.status
     breaker = gateway.breaker_for(profile.id)
+    resolved_key = gateway.router.resolve_api_key(profile)
     return {
         "id": profile.id,
         "label": profile.label,
@@ -32,8 +33,11 @@ def _describe(profile: Any, gateway: ModelGateway, manager: LlamaServerManager) 
         "kv_cache": profile.kv_cache,
         "configured": (
             bool(profile.model_path and profile.server_path)
-            if profile.is_local
-            else bool(profile.api_key and (profile.base_url if profile.kind.value == "openai_compat" else True))
+            if profile.kind.value == "llama"
+            else bool(
+                (resolved_key or profile.is_local)
+                and (profile.base_url if profile.kind.value == "openai_compat" else True)
+            )
         ),
         "model_path": profile.model_path,
         "server_path": profile.server_path,
@@ -68,7 +72,7 @@ async def switch_model(
     if profile is None:
         raise HTTPException(status_code=404, detail=f"Unknown profile '{payload.profile_id}'")
 
-    if profile.is_local:
+    if profile.kind.value == "llama":
         try:
             status = await manager.swap(profile)
         except (FileNotFoundError, ValueError) as exc:

@@ -51,12 +51,14 @@ from backend.storage.repository import Repository
 from backend.telemetry.recorder import TelemetryRecorder
 from backend.tools.automation_tools import register_automation_tools
 from backend.tools.builtin_phase1 import register_builtin_tools
+from backend.tools.code_intel import register_code_intel_tools
 from backend.tools.desktop_tools import register_desktop_tools
 from backend.tools.discovery import register_discovery_tools
 from backend.tools.memory_tools import register_memory_tools
 from backend.tools.packs import register_automation_pack
 from backend.tools.phase2 import register_phase2_tools
 from backend.tools.registry import ToolRegistry
+from backend.tools.web_tools import register_web_tools
 
 logging.basicConfig(
     level=logging.INFO,
@@ -116,6 +118,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # Phase 7 — the durable project memory.
         memory_manager = ProjectMemoryManager(repository)
         register_memory_tools(registry, manager=memory_manager)
+        # Phase 8 — native web search/fetch (PACK_WEB) & Tree-sitter code intel (PACK_CORE).
+        register_web_tools(registry, cache_db_path=db_path.parent / "web_cache.db")
+        register_code_intel_tools(registry)
         # Phase 7 — the per-run telemetry.
         telemetry_recorder = TelemetryRecorder(repository)
 

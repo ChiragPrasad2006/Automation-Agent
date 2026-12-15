@@ -73,8 +73,11 @@ def register_builtin_tools(
         for profile in (profiles or {}).values():
             configured = (
                 bool(profile.model_path and profile.server_path)
-                if profile.is_local
-                else bool(profile.api_key and (profile.base_url if profile.kind.value == "openai_compat" else True))
+                if profile.kind.value == "llama"
+                else bool(
+                    (profile.api_key or profile.is_local)
+                    and (profile.base_url if profile.kind.value == "openai_compat" else True)
+                )
             )
             items.append(
                 {

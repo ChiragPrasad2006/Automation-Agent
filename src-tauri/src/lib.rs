@@ -1,18 +1,17 @@
-//! The Tauri v2 desktop shell (Phase 7).
+//! The Tauri v2 desktop shell (Phase 7 + Phase 8 process-tree safety).
 //!
 //! The shell owns the FastAPI backend as a child process:
 //!
 //! * it picks a free localhost port (or falls back to 8000),
 //! * it spawns `backend/main.py` with the configured Python interpreter,
+//! * on Windows, it attaches the backend child process to a Win32 Job Object
+//!   (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so the entire process tree dies
+//!   if the shell exits or crashes,
 //! * it polls `/api/health` until the backend answers,
 //! * it exposes the `get_backend_url` command, so the frontend can find the
 //!   backend it was actually given (the port is dynamic, so it cannot be a
 //!   build-time constant),
-//! * and it kills the backend when the window closes.
-//!
-//! The backend itself owns the Windows Job Objects of `llama-server.exe`,
-//! the MCP servers and the desktop controller, so killing the backend
-//! process tears the whole tree down.
+//! * and it kills the backend process tree cleanly on `ExitRequested` / `Exit`.
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::process::{Child, Command, Stdio};
@@ -22,6 +21,186 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::{Manager, RunEvent, State};
+
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    type HANDLE = *mut c_void;
+    type BOOL = i32;
+
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> HANDLE;
+        fn SetInformationJobObject(
+            h_job: HANDLE,
+            job_object_information_class: i32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> BOOL;
+        fn AssignProcessToJobObject(h_job: HANDLE, h_process: HANDLE) -> BOOL;
+        fn TerminateJobObject(h_job: HANDLE, u_exit_code: u32) -> BOOL;
+        fn CloseHandle(h_object: HANDLE) -> BOOL;
+    }
+
+    /// Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+    pub struct JobObject {
+        handle: HANDLE,
+    }
+
+    // SAFETY: Win32 kernel handles can be transferred across threads while guarded by a Mutex.
+    unsafe impl Send for JobObject {}
+
+    impl JobObject {
+        pub fn new_kill_on_close() -> Result<Self, String> {
+            let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+            if handle.is_null() {
+                return Err("CreateJobObjectW returned NULL".to_string());
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+            if ok == 0 {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return Err("SetInformationJobObject failed".to_string());
+            }
+            Ok(Self { handle })
+        }
+
+        pub fn assign_child(&self, child: &Child) -> Result<(), String> {
+            if self.handle.is_null() {
+                return Err("JobObject handle is closed".to_string());
+            }
+            let process_handle = child.as_raw_handle() as HANDLE;
+            let ok = unsafe { AssignProcessToJobObject(self.handle, process_handle) };
+            if ok == 0 {
+                return Err("AssignProcessToJobObject failed".to_string());
+            }
+            Ok(())
+        }
+
+        pub fn terminate_and_close(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    TerminateJobObject(self.handle, 1);
+                    CloseHandle(self.handle);
+                }
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+
+    impl Drop for JobObject {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+/// Owned backend child process + optional Windows Job Object.
+pub struct BackendProcess {
+    pub child: Child,
+    #[cfg(windows)]
+    job: Option<win_job::JobObject>,
+}
+
+impl BackendProcess {
+    fn new(child: Child) -> Self {
+        #[cfg(windows)]
+        let job = match win_job::JobObject::new_kill_on_close() {
+            Ok(job) => {
+                if job.assign_child(&child).is_ok() {
+                    Some(job)
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        };
+        Self {
+            child,
+            #[cfg(windows)]
+            job,
+        }
+    }
+
+    fn shutdown(&mut self) {
+        #[cfg(windows)]
+        {
+            if let Some(mut job) = self.job.take() {
+                job.terminate_and_close();
+            }
+            // Fallback tree kill in case Job Object assignment was unavailable.
+            let pid = self.child.id();
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
 
 /// The state shared between the Tauri commands and the app.
 #[derive(Default)]
@@ -51,9 +230,11 @@ fn repo_root() -> std::path::PathBuf {
 
 /// The Python interpreter that runs the backend.
 ///
-/// The `LOCAL_AGENT_PYTHON` environment variable wins; otherwise the
-/// `python` on PATH is used.  The variable is what the Tauri settings and
-/// the desktop shortcuts set.
+/// Priority:
+/// 1. `LOCAL_AGENT_PYTHON` environment variable
+/// 2. `<repo_root>\.venv\Scripts\python.exe` (or `.venv/bin/python`)
+/// 3. `D:\MLops\.venv\Scripts\python.exe` (Windows shared MLops environment)
+/// 4. `python` on PATH
 fn python_interpreter(root: &std::path::Path) -> String {
     if let Ok(path) = std::env::var("LOCAL_AGENT_PYTHON") {
         let trimmed = path.trim();
@@ -62,11 +243,22 @@ fn python_interpreter(root: &std::path::Path) -> String {
         }
     }
     #[cfg(windows)]
-    let venv_python = root.join(".venv").join("Scripts").join("python.exe");
+    {
+        let venv_python = root.join(".venv").join("Scripts").join("python.exe");
+        if venv_python.exists() {
+            return venv_python.to_string_lossy().into_owned();
+        }
+        let mlops_python = std::path::Path::new(r"D:\MLops\.venv\Scripts\python.exe");
+        if mlops_python.exists() {
+            return mlops_python.to_string_lossy().into_owned();
+        }
+    }
     #[cfg(not(windows))]
-    let venv_python = root.join(".venv").join("bin").join("python");
-    if venv_python.exists() {
-        return venv_python.to_string_lossy().into_owned();
+    {
+        let venv_python = root.join(".venv").join("bin").join("python");
+        if venv_python.exists() {
+            return venv_python.to_string_lossy().into_owned();
+        }
     }
     "python".to_string()
 }
@@ -117,8 +309,8 @@ fn backend_is_healthy(port: u16) -> bool {
     head.starts_with("HTTP/1.") && head.contains(" 200 ")
 }
 
-/// Spawn the backend and wait until it answers.
-fn spawn_backend(port: u16) -> Result<Child, String> {
+/// Spawn the backend and attach it to a Windows Job Object.
+fn spawn_backend(port: u16) -> Result<BackendProcess, String> {
     let root = repo_root();
     let script = root.join("backend").join("main.py");
     if !script.exists() {
@@ -130,6 +322,7 @@ fn spawn_backend(port: u16) -> Result<Child, String> {
     command
         .args(["-m", "backend.main"])
         .current_dir(&root)
+        .env_remove("PYTHONPATH")
         .env("AGENT_HOST", "127.0.0.1")
         .env("AGENT_PORT", port.to_string())
         .env("PYTHONIOENCODING", "utf-8")
@@ -146,12 +339,13 @@ fn spawn_backend(port: u16) -> Result<Child, String> {
         command.creation_flags(CREATE_NO_WINDOW);
     }
 
-    command.spawn().map_err(|error| {
+    let child = command.spawn().map_err(|error| {
         format!(
             "Could not start the backend with {:?}: {error}",
             interpreter
         )
-    })
+    })?;
+    Ok(BackendProcess::new(child))
 }
 
 /// Wait for the backend to become healthy (or give up).
@@ -164,6 +358,17 @@ fn wait_for_backend(port: u16, timeout: Duration) -> bool {
         sleep(Duration::from_millis(250));
     }
     false
+}
+
+/// Shut down the backend process tree (idempotent).
+fn shutdown_backend(app_handle: &tauri::AppHandle) {
+    if let Some(child) = app_handle.try_state::<Mutex<Option<BackendProcess>>>() {
+        if let Ok(mut guard) = child.lock() {
+            if let Some(mut process) = guard.take() {
+                process.shutdown();
+            }
+        }
+    }
 }
 
 /// Return the backend URL to the frontend.
@@ -187,13 +392,11 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             let port = pick_port();
-            let mut child = spawn_backend(port)?;
+            let mut backend = spawn_backend(port)?;
 
             if !wait_for_backend(port, Duration::from_secs(60)) {
-                // The backend did not answer in time — do not leave a
-                // half-started process behind.
-                let _ = child.kill();
-                let _ = child.wait();
+                // The backend did not answer in time — kill its entire tree.
+                backend.shutdown();
                 return Err(format!(
                     "The backend did not become healthy on port {port}."
                 ).into());
@@ -206,26 +409,17 @@ pub fn run() {
             };
             app.manage(state);
 
-            // The child is kept alive for the lifetime of the app; the
-            // `RunEvent::Exit` handler below kills it.
-            app.manage(Mutex::new(Some(child)));
+            // The backend is kept alive for the lifetime of the app;
+            // `RunEvent::ExitRequested` / `RunEvent::Exit` tears down the tree.
+            app.manage(Mutex::new(Some(backend)));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![get_backend_url])
         .build(tauri::generate_context!())
         .expect("Could not build the Tauri application")
         .run(|app_handle, event| {
-            if let RunEvent::Exit = event {
-                // Kill the backend (and, through its Job Objects, every
-                // llama-server / MCP / desktop child).
-                if let Some(child) = app_handle.try_state::<Mutex<Option<Child>>>() {
-                    if let Ok(mut guard) = child.lock() {
-                        if let Some(mut process) = guard.take() {
-                            let _ = process.kill();
-                            let _ = process.wait();
-                        }
-                    }
-                }
+            if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+                shutdown_backend(app_handle);
             }
         });
 }

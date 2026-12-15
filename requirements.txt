@@ -25,3 +25,9 @@ watchdog>=4.0
 
 # Phase 7 - LangGraph multi-agent delegation, project memory, DPAPI secrets, telemetry
 langgraph>=0.2
+
+# Phase 8 - Native web tools & Tree-sitter code intelligence
+ddgs>=9.0
+beautifulsoup4>=4.12
+tree-sitter>=0.23
+tree-sitter-language-pack>=0.7

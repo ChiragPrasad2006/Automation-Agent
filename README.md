@@ -1,18 +1,22 @@
-# Automation-Agent — Phase 7
+# Automation-Agent — Phase 8
 
 A local-first AI coding & automation platform.
 
 FastAPI + SQLite + WebSockets backend bound strictly to `127.0.0.1`, a supervised
-`llama.cpp` runtime, cloud provider adapters with secret redaction and a circuit
-breaker, a serializable agent state machine with a pause/resume approval flow,
-and a React + TypeScript + Vite frontend that ships as a Tauri desktop app.
+`llama.cpp` runtime, multi-provider gateway (Ollama, Our Free Model, NVIDIA NIM,
+DSH, Gemini) with secret redaction and a circuit breaker, native SSRF-guarded web
+search/fetch, Tree-sitter code intelligence, a serializable agent state machine
+with a pause/resume approval flow, and a React + TypeScript + Vite frontend that
+ships as a Tauri desktop app.
 
-**Phase 7** adds the LangGraph multi-agent specialist workflows, the durable
-project memory with its session compaction, the Windows DPAPI secret vault, the
-per-run telemetry with the configuration import/export, and the Tauri v2 desktop
-shell.
+**Phase 8** adds native web tools (`web.search`, `web.fetch`), Tree-sitter symbol
+intelligence (`code.list_outline`, `code.find_symbol`, `code.find_references`),
+multi-provider configs (Ollama, Our Free Model, NVIDIA NIM), real token-telemetry
+benchmarking, `windows-mcp` templates, and Win32 Job Object process-tree safety
+in the Tauri shell.
 
-Status: see [`PHASE7_TODO.md`](PHASE7_TODO.md) for the tracked checklist.
+Status: see [`PHASE8_TODO.md`](PHASE8_TODO.md) for the tracked checklist.
+Phase 7 checklist: [`PHASE7_TODO.md`](PHASE7_TODO.md).
 Phase 6 checklist: [`PHASE6_TODO.md`](PHASE6_TODO.md).
 Phase 2 checklist: [`PHASE2_TODO.md`](PHASE2_TODO.md).
 Phase 1 checklist: [`PHASE1_TODO.md`](PHASE1_TODO.md).
@@ -44,11 +48,13 @@ backend/
   skills/                 models, manager (SKILL.md discovery, ranking, loading)
   tools/                  registry, builtin_phase1, filesystem, git_tools,
                           terminal_tools, phase2 (registration), packs, discovery, context,
-                          automation_tools (Phase 6), memory_tools (Phase 7)
+                          automation_tools (Phase 6), memory_tools (Phase 7),
+                          web_tools, code_intel (Phase 8)
   storage/                db (aiosqlite), repository
 frontend/                 React 18 + TS + Vite (base './', Tauri-ready)
-src-tauri/                the Tauri v2 desktop shell (Phase 7)
-config/models.yaml        the 5 model profiles
+src-tauri/                the Tauri v2 desktop shell (Phase 7 + Phase 8 Job Object)
+config/models.yaml        the 9 model profiles (llama.cpp, Ollama, OFM, NVIDIA NIM, DSH, Gemini)
+config/mcp_servers.yaml   the 5 MCP server templates (Phase 4 + Phase 8)
 config/agents.yaml        the multi-agent specialist profiles (Phase 7)
 skills/global/            the global SKILL.md catalogue
 benchmarks/               tasks.yaml + the isolated task fixtures
@@ -156,18 +162,18 @@ you switch to a local profile from the **Models** panel in the UI (or
 Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so a crash, a
 model swap or a backend shutdown can never leave an orphan behind.
 
-The three local profiles differ only in the KV-cache quantisation and the
-context length:
+The three local `llama.cpp` profiles use `q8_0/q8_0` KV-cache quantisation at
+64K, 86K, and 96K context lengths:
 
-| Profile id              | Flags                                                     | Context |
-| ----------------------- | --------------------------------------------------------- | ------- |
-| `qwen35_9b_q8_64k`      | `-ngl 99 -c 65536 -fa on -ctk q8_0 -ctv q8_0 --jinja`      | 64K     |
-| `qwen35_9b_hybrid_86k`  | `-ngl 99 -c 88064 -fa on -ctk q8_0 -ctv q4_0 --jinja`      | 86K     |
-| `qwen35_9b_hybrid_96k`  | `-ngl 99 -c 98304 -fa on -ctk q8_0 -ctv q4_0 --jinja`      | 96K     |
+| Profile id         | Flags                                                     | Context |
+| ------------------ | --------------------------------------------------------- | ------- |
+| `qwen35_9b_q8_64k` | `-ngl 99 -c 65536 -fa on -ctk q8_0 -ctv q8_0 --jinja`      | 64K     |
+| `qwen35_9b_q8_86k` | `-ngl 99 -c 88064 -fa on -ctk q8_0 -ctv q8_0 --jinja`      | 86K     |
+| `qwen35_9b_q8_96k` | `-ngl 99 -c 98304 -fa on -ctk q8_0 -ctv q8_0 --jinja`      | 96K     |
 
 All three bind `--host 127.0.0.1 --port 8081`.
 
-### 4.1 Testing Q8/Q8 (64K) vs Q8/Q4 (86K / 96K)
+### 4.1 Testing Q8/Q8 (64K / 86K / 96K)
 
 ```powershell
 # 1) Start the backend and open the UI, then pick "Qwen3.5 9B · Q8/Q8 · 64K"
@@ -177,9 +183,9 @@ All three bind `--host 127.0.0.1 --port 8081`.
 # 2) Watch the live VRAM pill in the header, and the server log:
 Get-Content .\data\logs\llama-server-qwen35_9b_q8_64k.log -Tail 40
 
-# 3) Switch to "Qwen3.5 9B · Q8/Q4 · 86K" in the Models panel.
+# 3) Switch to "Qwen3.5 9B · Q8/Q8 · 86K" in the Models panel.
 #    The old process is killed (Job Object) and a new one starts with:
-#      -ngl 99 -c 88064 -fa on -ctk q8_0 -ctv q4_0 --jinja --host 127.0.0.1 --port 8081
+#      -ngl 99 -c 88064 -fa on -ctk q8_0 -ctv q8_0 --jinja --host 127.0.0.1 --port 8081
 
 # 4) Repeat for the 96K profile (-c 98304).
 
@@ -569,14 +575,13 @@ is graded by assertions and pytest — never by the model's own report.
 # Dry run: exercises the harness without llama-server.exe
 D:\MLops\.venv\Scripts\python.exe scripts\benchmark_models.py --mock --output-dir data\benchmarks
 
-# Compare the KV-cache profiles
+# Compare the Q8/Q8 profiles
 D:\MLops\.venv\Scripts\python.exe scripts\benchmark_models.py `
-  --profiles qwen35_9b_q8_64k,qwen35_9b_hybrid_86k,qwen35_9b_hybrid_96k `
+  --profiles qwen35_9b_q8_64k,qwen35_9b_q8_86k,qwen35_9b_q8_96k `
   --output-dir data\benchmarks
 ```
 
-`qwen35_9b_q8_64k` runs `q8_0/q8_0` at 64K, the hybrid profiles run
-`q8_0/q4_0` at 86K and 96K. The harness reports the task pass rate, the
+`qwen35_9b_q8_64k`, `qwen35_9b_q8_86k`, and `qwen35_9b_q8_96k` all run `q8_0/q8_0` at 64K, 86K, and 96K. The harness reports the task pass rate, the
 invalid tool calls, the retries, the TTFT, the tokens/second, the peak VRAM
 (`pynvml`) and the estimated prompt tokens per profile, and writes
 `report.json` plus a readable `report.md` comparison table.
@@ -592,15 +597,16 @@ tiered, approved and dispatched exactly like a built-in one.
 
 ### 10.1 Configuration
 
-The server templates live in `config/mcp_servers.yaml`.  Three starters ship
-with the project, all **disabled** so a fresh checkout never needs `npx` or
-an API key to boot:
+The server templates live in `config/mcp_servers.yaml`.  Five starters ship
+with the project (three core + two Phase 8 `windows-mcp` templates), all **disabled** so a fresh checkout never needs `npx`, `uvx` or an API key to boot:
 
-| server     | transport | command                              | default tier |
-|------------|-----------|--------------------------------------|--------------|
-| `context7` | stdio     | `npx -y @upstash/context7-mcp`       | 0 (Read)     |
-| `playwright` | stdio   | `npx -y @playwright/mcp@latest`       | 2 (Execute)  |
-| `github`   | stdio     | `npx -y @modelcontextprotocol/server-github` | 2 (Execute) |
+| server             | transport | command / url                                                                 | default tier |
+|--------------------|-----------|-------------------------------------------------------------------------------|--------------|
+| `context7`         | stdio     | `npx -y @upstash/context7-mcp`                                                | 0 (Read)     |
+| `playwright`       | stdio     | `npx -y @playwright/mcp@latest`                                               | 2 (Execute)  |
+| `github`           | stdio     | `npx -y @modelcontextprotocol/server-github`                                  | 2 (Execute)  |
+| `windows_mcp`      | stdio     | `uvx --python 3.13 windows-mcp serve --transport stdio`                       | 2 (Execute)  |
+| `windows_mcp_http` | http      | `http://127.0.0.1:8083/mcp`                                                   | 2 (Execute)  |
 
 Enable a server by flipping `enabled: true` in the YAML, or through the
 **MCP Servers** panel in the UI (or `PATCH /api/mcp/servers/{id}`).  The
@@ -879,17 +885,74 @@ request — the regular browser mode is completely unaffected.  Closing the
 window kills the backend, which tears down the `llama-server.exe`, MCP server
 and desktop-controller children through their Job Objects.
 
-> **Note:** `cargo check` passes cleanly with the `stable-x86_64-pc-windows-gnu`
-> toolchain (`rustc 1.100.1`). Building with the `x86_64-pc-windows-msvc` target
-> additionally requires the Windows 10/11 SDK (`kernel32.lib`).
+> **Note:** `cargo check` and `cargo build` pass cleanly with the `stable-x86_64-pc-windows-gnu`
+> toolchain (`rustc 1.100.1`, using `crate-type = ["rlib"]` in `src-tauri/Cargo.toml`).
+> Building with the `x86_64-pc-windows-msvc` target additionally requires the Windows 10/11 SDK (`kernel32.lib`).
 
 ---
 
-## 14. Phase 6 boundaries
+## 14. Phase 8 — Polish, Native Web Tools, Tree-sitter, Multi-Provider & MCP Templates
 
-Deliberately **not** implemented yet — they belong to later phases:
-LanceDB vector memory and the Windows Credential Manager.  The LangGraph
-multi-agent graphs, the DPAPI secret vault and the Tauri Rust bindings are
-Phase 7 and are described above.  `AgentState` is the contract the LangGraph
-graph wraps, and `frontend/src/config/env.ts` centralises every URL so the
-Tauri shell can inject a dynamic port.
+Status: see [`PHASE8_TODO.md`](PHASE8_TODO.md) for the tracked checklist.
+
+### 14.1 `ripgrep` (`rg`) & Python dependencies
+
+```powershell
+# Install ripgrep if missing on PATH
+winget install --id BurntSushi.ripgrep.MSVC -e --accept-package-agreements --accept-source-agreements
+
+# Sync Phase 8 dependencies (ddgs, beautifulsoup4, tree-sitter, tree-sitter-language-pack)
+D:\MLops\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+### 14.2 Multi-provider `.env` configuration
+
+`config/models.yaml` configures local `llama.cpp` (`q8_0/q8_0` only), local **Ollama**, **Our Free Model** (`Ebony-Vinyl/dsh-our-free-model`), **NVIDIA NIM**, **DSH**, and **Gemini**. API keys are resolved from the DPAPI `WindowsSecretStore` first and `.env` second; cloud providers pass through `privacy.py` secret redaction while local profiles (`llama.cpp`, `ollama_local`) stay local-only.
+
+```dotenv
+# Local Ollama (OpenAI-compatible)
+OLLAMA_API_URL=http://127.0.0.1:11434/v1
+OLLAMA_API_KEY=ollama
+OLLAMA_MODEL=qwen3.5:9b
+
+# Our Free Model (use http://127.0.0.1:18899/v1 for DSH plugin local forward)
+OFM_API_URL=http://127.0.0.1:18900/v1
+OFM_API_KEY=your-ofm-local-forward-key
+OFM_DEEPSEEK_MODEL=deepseek-v4.1-flash
+OFM_HY4_MODEL=tencent/hy4-flash
+
+# NVIDIA NIM
+NVIDIA_NIM_API_URL=https://integrate.api.nvidia.com/v1
+NVIDIA_NIM_API_KEY=nvapi-your-key-here
+NVIDIA_NIM_MODEL=minimaxai/minimax-m3.1-flash
+```
+
+### 14.3 Native `web.*` & Tree-sitter `code.*` tools
+
+* **`PACK_WEB` (`web`, Tier 0 Read):**
+  * `web.search(query, max_results=5)` — `ddgs.DDGS().text(...)`, tagged `untrusted_external_data: true`.
+  * `web.fetch(url, max_chars=12000)` — `httpx` + `BeautifulSoup` extraction (strips `<script>`, `<style>`, `<nav>`, `<noscript>`), strict SSRF guard (blocks loopback, link-local, RFC1918 private IPs, and non-HTTP schemes across redirects), 15-minute in-memory + SQLite TTL cache.
+  * Pre-classifier keywords: `search the web`, `look up online`, `fetch url`, `http://`, `https://`.
+* **`PACK_CORE` (`code.*`, Tier 0 Read via `WorkspaceGuard`):**
+  * `code.list_outline(path)` — Tree-sitter symbol outline for Python (with `ast` fallback), TypeScript, TSX, JavaScript, Rust, and JSON.
+  * `code.find_symbol(name, path=".", kind=None)` — workspace symbol definition search (capped at 30 hits).
+  * `code.find_references(symbol, path=".")` — word-boundary `\b<symbol>\b` reference search via `rg` (or Python regex fallback), excluding comments and ignored/secret paths (capped at 50 hits).
+
+### 14.4 `windows-mcp` templates & Tauri build
+
+`config/mcp_servers.yaml` includes two disabled-by-default templates:
+* `windows_mcp` (`stdio`): `uvx --python 3.13 windows-mcp serve --transport stdio` (`default_tier: 2`, `DisplayInventory`, `Screenshot`, and `Snapshot` overridable to Tier 0).
+* `windows_mcp_http` (`http`): `http://127.0.0.1:8083/mcp` (`uvx --python 3.13 windows-mcp serve --transport streamable-http --host 127.0.0.1 --port 8083`).
+
+`src-tauri/src/lib.rs` resolves `LOCAL_AGENT_PYTHON`, `.venv`, or `D:\MLops\.venv\Scripts\python.exe`, strips any stray `PYTHONPATH` before spawning the backend, attaches the spawned Python backend to a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), and tears down the entire process tree on `ExitRequested` / `Exit`.
+
+```powershell
+# Build Tauri desktop shell (produces target/debug/local-agent-desktop.exe)
+cd src-tauri
+cargo build
+cd ..
+
+# Opt-in live MCP and Tauri smoke verification
+D:\MLops\.venv\Scripts\python.exe scripts\verify_live_mcp_and_tauri.py --mcp
+D:\MLops\.venv\Scripts\python.exe scripts\verify_live_mcp_and_tauri.py --tauri
+```

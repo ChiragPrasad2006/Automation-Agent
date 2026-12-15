@@ -65,3 +65,35 @@ servers:
       get_pull_request: { enabled: true, tier: 0 }
       list_pull_requests: { enabled: true, tier: 0 }
       search_repositories: { enabled: true, tier: 0 }
+
+  # Windows desktop automation via windows-mcp (stdio).
+  # Read-only inspection tools can be overridden to Tier 0; actions stay Tier 2.
+  - server_id: windows_mcp
+    name: Windows MCP
+    transport: stdio
+    command: uvx
+    args: ["--python", "3.13", "windows-mcp", "serve", "--transport", "stdio"]
+    env_refs: []
+    headers_env_refs: []
+    enabled: false
+    default_tier: 2
+    tool_overrides:
+      DisplayInventory: { enabled: true, tier: 0 }
+      Screenshot: { enabled: true, tier: 0 }
+      Snapshot: { enabled: true, tier: 0 }
+
+  # Windows desktop automation via windows-mcp (streamable-HTTP).
+  # Launch manually with:
+  #   uvx --python 3.13 windows-mcp serve --transport streamable-http --host 127.0.0.1 --port 8083
+  - server_id: windows_mcp_http
+    name: Windows MCP (HTTP)
+    transport: http
+    url: http://127.0.0.1:8083/mcp
+    env_refs: []
+    headers_env_refs: []
+    enabled: false
+    default_tier: 2
+    tool_overrides:
+      DisplayInventory: { enabled: true, tier: 0 }
+      Screenshot: { enabled: true, tier: 0 }
+      Snapshot: { enabled: true, tier: 0 }

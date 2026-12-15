@@ -8,7 +8,8 @@ rust-version = "1.77"
 
 [lib]
 name = "local_agent_desktop_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Desktop-only rlib; avoids MinGW PE 65,535 export-ordinal limit when building cdylib on Windows GNU.
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

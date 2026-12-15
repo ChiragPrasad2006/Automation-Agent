@@ -18,59 +18,45 @@ profiles:
   model_env: GEMINI_MODEL
   model: gemini-2.5-flash
   fallbacks: []
-- id: qwen35_9b_hybrid_86k
-  label: Qwen3.5 9B · Q8/Q4 · 86K
-  kind: llama
-  is_local: true
-  model_path_env: LOCAL_GGUF_PATH
-  server_path_env: LLAMA_SERVER_PATH
-  host_env: LLAMA_HOST
-  port_env: LLAMA_PORT
-  args:
-  - -ngl
-  - '99'
-  - -c
-  - '88064'
-  - -fa
-  - 'on'
-  - -ctk
-  - q8_0
-  - -ctv
-  - q4_0
-  - --jinja
-  - --host
-  - 127.0.0.1
-  - --port
-  - '8081'
-  ctx_size: 88064
-  kv_cache: q8_0/q4_0
+- id: nvidia_minimax_m31_flash
+  label: MiniMax M3.1 Flash (NVIDIA NIM, cloud)
+  kind: openai_compat
+  is_local: false
+  base_url_env: NVIDIA_NIM_API_URL
+  api_key_env: NVIDIA_NIM_API_KEY
+  model_env: NVIDIA_NIM_MODEL
+  base_url: https://integrate.api.nvidia.com/v1
+  model: minimaxai/minimax-m3.1-flash
   fallbacks: []
-- id: qwen35_9b_hybrid_96k
-  label: Qwen3.5 9B · Q8/Q4 · 96K
-  kind: llama
+- id: ofm_deepseek_v41_flash
+  label: DeepSeek V4.1 Flash (Our Free Model, cloud)
+  kind: openai_compat
+  is_local: false
+  base_url_env: OFM_API_URL
+  api_key_env: OFM_API_KEY
+  model_env: OFM_DEEPSEEK_MODEL
+  base_url: http://127.0.0.1:18900/v1
+  model: deepseek-v4.1-flash
+  fallbacks: []
+- id: ofm_tencent_hy4_flash
+  label: Tencent HY4 Flash (Our Free Model, cloud)
+  kind: openai_compat
+  is_local: false
+  base_url_env: OFM_API_URL
+  api_key_env: OFM_API_KEY
+  model_env: OFM_HY4_MODEL
+  base_url: http://127.0.0.1:18900/v1
+  model: tencent/hy4-flash
+  fallbacks: []
+- id: ollama_local
+  label: Ollama Local (Qwen3.5 9B)
+  kind: openai_compat
   is_local: true
-  model_path_env: LOCAL_GGUF_PATH
-  server_path_env: LLAMA_SERVER_PATH
-  host_env: LLAMA_HOST
-  port_env: LLAMA_PORT
-  args:
-  - -ngl
-  - '99'
-  - -c
-  - '98304'
-  - -fa
-  - 'on'
-  - -ctk
-  - q8_0
-  - -ctv
-  - q4_0
-  - --jinja
-  - --host
-  - 127.0.0.1
-  - --port
-  - '8081'
-  ctx_size: 98304
-  kv_cache: q8_0/q4_0
+  base_url_env: OLLAMA_API_URL
+  api_key_env: OLLAMA_API_KEY
+  model_env: OLLAMA_MODEL
+  base_url: http://127.0.0.1:11434/v1
+  model: qwen3.5:9b
   fallbacks: []
 - id: qwen35_9b_q8_64k
   label: Qwen3.5 9B · Q8/Q8 · 64K

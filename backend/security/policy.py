@@ -113,6 +113,12 @@ DEFAULT_TOOL_TIERS: dict[str, int] = {
     # Phase 7 — project memory (Tier 0 inspect, Tier 1 write — approval-bound)
     "memory.list_facts": TIER_READ,
     "memory.propose_fact": TIER_MODIFY,
+    # Phase 8 — native web search/fetch & Tree-sitter code intelligence (Tier 0)
+    "web.search": TIER_READ,
+    "web.fetch": TIER_READ,
+    "code.list_outline": TIER_READ,
+    "code.find_symbol": TIER_READ,
+    "code.find_references": TIER_READ,
 }
 
 # Phase 1 tools keep their original behaviour.
