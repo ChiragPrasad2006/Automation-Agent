@@ -10,9 +10,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from typing import Any, Awaitable, Callable
 
-from backend.core.context_builder import DEFAULT_CONTEXT_LENGTH, ContextBuilder
+from backend.core.context_builder import (
+    DEFAULT_CONTEXT_LENGTH,
+    ContextBuilder,
+    estimate_messages_tokens,
+    estimate_tokens,
+)
 from backend.core.events import EventBus, EventType, make_event
 from backend.core.state import (
     AgentState,
@@ -83,6 +89,10 @@ class Orchestrator:
         redactor: SecretRedactor | None = None,
         resource_scheduler: Any = None,
         automation_scheduler: Any = None,
+        automation_worker: Any = None,
+        memory_manager: Any = None,
+        telemetry_recorder: Any = None,
+        vram_provider: Any = None,
     ) -> None:
         self.gateway = gateway
         self.registry = registry
@@ -101,6 +111,19 @@ class Orchestrator:
         self.resource_scheduler = resource_scheduler
         # Phase 6 — the automation scheduler (exposed to the automation tools).
         self.automation_scheduler = automation_scheduler
+        # Phase 7 — the automation worker.  It owns the post-resume hook that
+        # syncs a paused background run's parent ``automation_runs`` row once
+        # the user approves or rejects the pending tool call in Chat.
+        self.automation_worker = automation_worker
+        # Phase 7 — the durable project memory.  Only the **approved** facts
+        # are injected into the pinned context section.
+        self.memory_manager = memory_manager
+        # Phase 7 — the telemetry recorder and the VRAM probe used for the
+        # peak-VRAM metric of a run.
+        self.telemetry_recorder = telemetry_recorder
+        self.vram_provider = vram_provider
+        # The per-run telemetry metrics, flushed when the run finishes.
+        self._telemetry_metrics: dict[str, dict[str, Any]] = {}
         self._tasks: dict[str, asyncio.Task[AgentState]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         # Static, per-session data that is pinned into the system prompt.
@@ -198,6 +221,7 @@ class Orchestrator:
                 enabled_packs=list(state.enabled_packs),
                 loaded_skills=list(state.loaded_skills),
                 automation_scheduler=self.automation_scheduler,
+                memory_manager=self.memory_manager,
             )
 
         settings = dict(project.get("settings") or {})
@@ -230,6 +254,7 @@ class Orchestrator:
             enabled_packs=list(state.enabled_packs),
             loaded_skills=list(state.loaded_skills),
             automation_scheduler=self.automation_scheduler,
+            memory_manager=self.memory_manager,
         )
 
     def _pin_project_summary(
@@ -255,6 +280,7 @@ class Orchestrator:
         of the system prompt.
         """
         if session_id in self._pinned_project:
+            await self.refresh_pinned_memory(session_id)
             return
         session = await self.repository.get_session(session_id)
         project_id = (session or {}).get("project_id") or ""
@@ -264,6 +290,34 @@ class Orchestrator:
         if not project:
             return
         self._pin_project_summary(session_id, project)
+        await self.refresh_pinned_memory(session_id)
+
+    async def refresh_pinned_memory(self, session_id: str) -> None:
+        """Refresh the approved project facts inside the pinned block.
+
+        Only the **approved** facts are injected.  They are sorted by
+        ``(category, id)``, so the same set of facts always renders the same
+        bytes and the KV-cache prefix stays reusable.  The block carries no
+        identifier and no timestamp — a timestamp in the pinned prefix would
+        change it on every write.
+
+        A new approval changes the pinned prefix, exactly like loading a
+        skill does: it is a sanctioned one-time invalidation.
+        """
+        pinned = self._pinned_project.get(session_id)
+        if pinned is None or self.memory_manager is None:
+            return
+        session = await self.repository.get_session(session_id)
+        project_id = str((session or {}).get("project_id") or "")
+        facts = (
+            await self.memory_manager.approved(project_id) if project_id else []
+        )
+        block = self.memory_manager.pinned_block(facts)
+        # A copy — the cached summary must not be mutated in place.
+        updated = {k: v for k, v in pinned.items() if k != "memory"}
+        if block:
+            updated["memory"] = block
+        self._pinned_project[session_id] = updated
 
     @staticmethod
     def _static_project_summary(project: dict[str, Any]) -> dict[str, Any]:
@@ -398,6 +452,7 @@ class Orchestrator:
         profile_id: str = "",
         run_id: str | None = None,
         priority: Priority | int = Priority.P1_INTERACTIVE,
+        workflow_mode: str = "single",
     ) -> AgentState:
         """Persist the user message, create the state and run the loop."""
         profile = profile_id or self.default_profile_id
@@ -426,6 +481,7 @@ class Orchestrator:
             enabled_packs=enabled_packs,
             loaded_skills=loaded_skills,
             dynamic_discovery_enabled=dynamic_discovery,
+            workflow_mode=str(workflow_mode or "single"),
         )
         if run_id:
             state.run_id = run_id
@@ -462,6 +518,8 @@ class Orchestrator:
     async def run(self, state: AgentState) -> AgentState:
         """Execute the agent loop for the given state until it settles."""
         try:
+            if state.workflow_mode == "multi_agent":
+                return await self._run_workflow(state)
             while state.step < state.max_steps:
                 if state.status is not RunStatus.RUNNING:
                     break
@@ -522,6 +580,7 @@ class Orchestrator:
                 state.status = RunStatus.COMPLETED
             state.touch()
             await self.repository.save_agent_state(state)
+            await self._flush_telemetry(state)
             await self.emit(state, EventType.RUN_COMPLETED, {"status": state.status.value})
             return state
         except ResourceDeferred as exc:
@@ -542,10 +601,61 @@ class Orchestrator:
             state.error = str(exc)
             state.touch()
             await self.repository.save_agent_state(state)
+            await self._flush_telemetry(state)
             await self.emit(
                 state, EventType.RUN_FAILED, {"error": str(exc), "status": state.status.value}
             )
             return state
+
+    # --------------------------------------------------------------- workflow
+    async def _run_workflow(self, state: AgentState) -> AgentState:
+        """Run the Phase 7 multi-agent specialist workflow.
+
+        The workflow delegates through this orchestrator's own gateway,
+        registry and policy, so the redaction, the permission tiers, the
+        approval flow and the VRAM priority all apply unchanged.
+
+        A specialist that needs an approval pauses the *run* — the pending
+        approval is stored on the shared state, so the Chat approval card
+        works exactly like it does for a single-agent run.  The already
+        finished specialists are cached in ``state.workflow_state``, so the
+        resumed run does not repeat their work.
+        """
+        from backend.agents.graph import AgentWorkflow, WorkflowPaused
+        from backend.agents.registry import get_registry
+
+        registry = get_registry()
+        workflow = AgentWorkflow(self, registry, emit=self.emit)
+        try:
+            result = await workflow.run(state)
+        except WorkflowPaused as paused:
+            state.pending_approval = paused.pending
+            state.status = RunStatus.WAITING_APPROVAL
+            state.touch()
+            await self.repository.save_agent_state(state)
+            await self.emit(
+                state,
+                EventType.APPROVAL_REQUIRED,
+                {
+                    "tool_call": paused.pending.tool_call.model_dump(),
+                    "tier": paused.pending.tier,
+                    "preview": paused.pending.preview,
+                    "server_id": paused.pending.server_id,
+                    "mcp_tool_name": paused.pending.mcp_tool_name,
+                    "source": "mcp" if paused.pending.server_id else "native",
+                },
+            )
+            return state
+
+        answer = result.answer
+        if answer:
+            await self._append_assistant_message(state, answer, [])
+        state.status = RunStatus.COMPLETED
+        state.touch()
+        await self.repository.save_agent_state(state)
+        await self._flush_telemetry(state)
+        await self.emit(state, EventType.RUN_COMPLETED, {"status": state.status.value})
+        return state
 
     # --------------------------------------------------------------- model call
     async def _yield_to_interactive(self, state: AgentState) -> None:
@@ -572,7 +682,12 @@ class Orchestrator:
         context: ExecutionContext | None = None,
     ) -> tuple[str, list[ToolCall]]:
         """Stream one model turn; returns the text and the tool calls it requested."""
-        history = [m for m in state.messages if m.role != "system"]
+        history = [
+            m
+            for m in state.messages
+            if m.role != "system"
+            or m.content.startswith("Summary of the earlier conversation:")
+        ]
         # Pinned metadata excludes mutable per-step/per-run counters so llama.cpp
         # can reuse its KV prefix cache across tool-loop turns and session turns.
         metadata = self._pinned_metadata(state)
@@ -589,10 +704,20 @@ class Orchestrator:
         text_parts: list[str] = []
         tool_calls: list[ToolCall] = []
         priority = self._run_priorities.get(state.run_id, Priority.P1_INTERACTIVE)
+        # Phase 7 — the telemetry of this model turn.  The time-to-first-token
+        # is measured from the request, the completion tokens are counted
+        # while the answer streams in.
+        started = time.monotonic()
+        first_token_at: float | None = None
+        prompt_tokens = estimate_messages_tokens(messages)
+        provider_prompt_tokens: int | None = None
+        provider_completion_tokens: int | None = None
         async for delta in self.gateway.stream_chat(
             state.profile_id, request, priority=priority
         ):
             if delta.type is DeltaType.TEXT:
+                if first_token_at is None:
+                    first_token_at = time.monotonic()
                 text_parts.append(delta.text)
                 await self.emit(state, EventType.TOKEN_DELTA, {"text": delta.text})
             elif delta.type is DeltaType.TOOL_CALL and delta.tool_call is not None:
@@ -600,8 +725,92 @@ class Orchestrator:
                 if not call.id:
                     call = call.model_copy(update={"id": new_id("call")})
                 tool_calls.append(call)
+            elif delta.type is DeltaType.DONE:
+                if delta.prompt_tokens is not None:
+                    provider_prompt_tokens = delta.prompt_tokens
+                if delta.completion_tokens is not None:
+                    provider_completion_tokens = delta.completion_tokens
 
-        return "".join(text_parts), tool_calls
+        text = "".join(text_parts)
+        self._record_model_telemetry(
+            state,
+            prompt_tokens=(
+                provider_prompt_tokens
+                if provider_prompt_tokens is not None
+                else prompt_tokens
+            ),
+            completion_tokens=(
+                provider_completion_tokens
+                if provider_completion_tokens is not None
+                else estimate_tokens(text)
+            ),
+            ttft_ms=int((first_token_at - started) * 1000)
+            if first_token_at is not None
+            else 0,
+            elapsed=time.monotonic() - started,
+        )
+        return text, tool_calls
+
+    def _record_model_telemetry(
+        self,
+        state: AgentState,
+        *,
+        prompt_tokens: int,
+        completion_tokens: int,
+        ttft_ms: int,
+        elapsed: float,
+    ) -> None:
+        """Accumulate the metrics of one model turn into the run's telemetry."""
+        metrics = self._telemetry_metrics.get(state.run_id)
+        if metrics is None:
+            metrics = {"ttft_ms": 0, "completion_tokens": 0, "elapsed": 0.0}
+            self._telemetry_metrics[state.run_id] = metrics
+        if ttft_ms and not metrics["ttft_ms"]:
+            # The first turn's TTFT is the run's TTFT.
+            metrics["ttft_ms"] = ttft_ms
+        metrics["completion_tokens"] += int(completion_tokens)
+        metrics["elapsed"] += float(elapsed)
+        metrics["prompt_tokens"] = int(
+            metrics.get("prompt_tokens", 0) + int(prompt_tokens)
+        )
+        self._telemetry_metrics[state.run_id] = metrics
+
+    async def _flush_telemetry(self, state: AgentState) -> None:
+        """Write the telemetry row of a finished run."""
+        recorder = self.telemetry_recorder
+        if recorder is None:
+            return
+        metrics = self._telemetry_metrics.pop(state.run_id, {}) or {}
+        completion_tokens = int(metrics.get("completion_tokens", 0))
+        elapsed = float(metrics.get("elapsed", 0.0))
+        tokens_per_sec = (
+            round(completion_tokens / elapsed, 2) if elapsed > 0 else 0.0
+        )
+        peak_vram = 0
+        vram = getattr(self, "vram_provider", None)
+        if callable(vram):
+            try:
+                snapshot = vram()
+                peak_vram = int(snapshot.get("used_mb", 0) or 0)
+            except Exception as exc:  # noqa: BLE001 - telemetry must not break a run
+                logger.debug("Could not read the VRAM snapshot: %s", exc)
+        provider = ""
+        profile = self.gateway.profiles.get(state.profile_id)
+        if profile is not None:
+            provider = str(getattr(getattr(profile, "kind", None), "value", "") or "")
+        tool_calls = sum(
+            1 for step in state.steps if step.kind == "tool"
+        )
+        await recorder.record_run(
+            state,
+            provider=provider,
+            ttft_ms=int(metrics.get("ttft_ms", 0)),
+            tokens_per_sec=tokens_per_sec,
+            prompt_tokens=int(metrics.get("prompt_tokens", 0)),
+            completion_tokens=completion_tokens,
+            tool_calls=tool_calls,
+            peak_vram_mb=peak_vram,
+        )
 
     async def _append_assistant_message(
         self, state: AgentState, content: str, tool_calls: list[ToolCall]
@@ -619,6 +828,25 @@ class Orchestrator:
         )
 
     # -------------------------------------------------------------- tool calls
+    async def execute_tool_calls(
+        self,
+        state: AgentState,
+        tool_calls: list[ToolCall],
+        context: ExecutionContext | None = None,
+    ) -> PendingApproval | None:
+        """Execute tool calls through the standard pipeline.
+
+        This is the public entry point used by the Phase 7 multi-agent
+        workflow: a specialist's tool call goes through exactly the same
+        tier check, denial filter and approval flow as a single-agent call.
+        It returns the pending approval when the run must pause.
+        """
+        return await self._handle_tool_calls(state, tool_calls, context)
+
+    def run_priority(self, run_id: str) -> Priority:
+        """The scheduling priority of a run (P1 for an interactive run)."""
+        return self._run_priorities.get(run_id, Priority.P1_INTERACTIVE)
+
     async def _handle_tool_calls(
         self,
         state: AgentState,
@@ -1020,8 +1248,11 @@ class Orchestrator:
             await self.repository.save_agent_state(state)
             paused_or_stopped = await self._resume_remaining_tools(state)
             if paused_or_stopped is not None:
+                await self._sync_background_run(paused_or_stopped)
                 return paused_or_stopped
-            return await self.run(state)
+            final = await self.run(state)
+            await self._sync_background_run(final)
+            return final
 
     async def reject(self, run_id: str, reason: str = "") -> AgentState:
         """Reject the pending tool call, record it and resume the run."""
@@ -1049,8 +1280,30 @@ class Orchestrator:
             await self.repository.save_agent_state(state)
             paused_or_stopped = await self._resume_remaining_tools(state)
             if paused_or_stopped is not None:
+                await self._sync_background_run(paused_or_stopped)
                 return paused_or_stopped
-            return await self.run(state)
+            final = await self.run(state)
+            await self._sync_background_run(final)
+            return final
+
+    async def _sync_background_run(self, state: AgentState) -> None:
+        """Tell the automation worker that a paused background run resumed.
+
+        The hook is a no-op for interactive runs — the worker only acts when
+        the session belongs to a background job whose parent row is still
+        ``waiting_approval``.  It must never break the resume path, so every
+        failure is logged and swallowed.
+        """
+        worker = self.automation_worker
+        if worker is None:
+            return
+        sync = getattr(worker, "sync_resumed_run", None)
+        if sync is None:
+            return
+        try:
+            await sync(state)
+        except Exception as exc:  # noqa: BLE001 - the resume must not fail here
+            logger.warning("Could not sync the background run after resume: %s", exc)
 
     async def cancel(self, run_id: str) -> AgentState:
         """Cancel a run that is in flight or waiting for approval."""
@@ -1067,12 +1320,15 @@ class Orchestrator:
             except asyncio.CancelledError:
                 pass
             loaded = await self.repository.load_agent_state(run_id)
+            if loaded is not None:
+                await self._sync_background_run(loaded)
             return loaded or state
         state.pending_approval = None
         state.pending_tool_calls = []
         state.status = RunStatus.CANCELLED
         state.touch()
         await self.repository.save_agent_state(state)
+        await self._sync_background_run(state)
         await self.emit(state, EventType.RUN_CANCELLED, {"status": state.status.value})
         return state
 

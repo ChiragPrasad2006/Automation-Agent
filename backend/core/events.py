@@ -40,6 +40,11 @@ class EventType(str, Enum):
     AUTOMATION_JOB_STATUS = "automation.job_status"
     AUTOMATION_RUN_UPDATE = "automation.run_update"
     AUTOMATION_NOTIFICATION = "automation.notification"
+    # Phase 7 — the multi-agent specialist workflow.
+    AGENT_WORKFLOW_STARTED = "agent.workflow_started"
+    AGENT_SPECIALIST_STARTED = "agent.specialist_started"
+    AGENT_SPECIALIST_COMPLETED = "agent.specialist_completed"
+    AGENT_WORKFLOW_COMPLETED = "agent.workflow_completed"
 
 
 class AgentEvent(BaseModel):

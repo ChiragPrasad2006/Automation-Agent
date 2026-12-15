@@ -6,6 +6,7 @@ import { ContextPreviewModal } from './components/ContextPreviewModal'
 import { HeaderBar } from './components/HeaderBar'
 import { McpPanel } from './components/McpPanel'
 import { ModelPanel } from './components/ModelPanel'
+import { SettingsPanel } from './components/SettingsPanel'
 import { Sidebar } from './components/Sidebar'
 import { SkillsPanel } from './components/SkillsPanel'
 import { useAgentStore } from './stores/agentStore'
@@ -17,6 +18,8 @@ export default function App(): JSX.Element {
   const runStatus = useAgentStore((s) => s.runStatus)
   const error = useAgentStore((s) => s.error)
   const view = useAgentStore((s) => s.view)
+  const workflowMode = useAgentStore((s) => s.workflowMode)
+  const setWorkflowMode = useAgentStore((s) => s.setWorkflowMode)
   const [draft, setDraft] = useState('')
 
   useEffect(() => {
@@ -57,6 +60,20 @@ export default function App(): JSX.Element {
                     }}
                   />
                   <div className="composer-actions">
+                    <div className="workflow-toggle" title="How the run is executed">
+                      <button
+                        className={`workflow-toggle-option ${workflowMode === 'single' ? 'workflow-toggle-active' : ''}`}
+                        onClick={() => setWorkflowMode('single')}
+                      >
+                        Single Agent
+                      </button>
+                      <button
+                        className={`workflow-toggle-option ${workflowMode === 'multi_agent' ? 'workflow-toggle-active' : ''}`}
+                        onClick={() => setWorkflowMode('multi_agent')}
+                      >
+                        Multi-Agent
+                      </button>
+                    </div>
                     {runBusy && (
                       <button className="btn btn-cancel" onClick={() => void cancelRun()}>
                         Cancel
@@ -80,6 +97,8 @@ export default function App(): JSX.Element {
             <McpPanel />
           ) : view === 'automations' ? (
             <AutomationsPanel />
+          ) : view === 'settings' ? (
+            <SettingsPanel />
           ) : (
             <ModelPanel />
           )}

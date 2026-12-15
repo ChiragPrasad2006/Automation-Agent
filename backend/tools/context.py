@@ -37,6 +37,9 @@ class ExecutionContext:
     # Phase 6 — the automation scheduler of the running backend.  It is a
     # live object (never persisted), so it is excluded from ``to_dict``.
     automation_scheduler: Any = field(default=None, repr=False)
+    # Phase 7 — the project-memory manager of the running backend.  It is a
+    # live object too, so it is excluded from ``to_dict``.
+    memory_manager: Any = field(default=None, repr=False)
 
     @property
     def root_path(self) -> Path:
@@ -79,6 +82,7 @@ def build_context(
     enabled_packs: list[str] | None = None,
     loaded_skills: list[str] | None = None,
     automation_scheduler: Any = None,
+    memory_manager: Any = None,
 ) -> ExecutionContext:
     """Create an :class:`ExecutionContext` with sane defaults."""
     return ExecutionContext(
@@ -95,6 +99,7 @@ def build_context(
         enabled_packs=list(enabled_packs or []),
         loaded_skills=list(loaded_skills or []),
         automation_scheduler=automation_scheduler,
+        memory_manager=memory_manager,
     )
 
 

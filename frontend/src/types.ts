@@ -96,6 +96,10 @@ export type AgentEventType =
   | 'automation.job_status'
   | 'automation.run_update'
   | 'automation.notification'
+  | 'agent.workflow_started'
+  | 'agent.specialist_started'
+  | 'agent.specialist_completed'
+  | 'agent.workflow_completed'
   | 'vram.update'
   | 'ws.connected'
   | 'ws.ping'
@@ -499,4 +503,96 @@ export interface AutomationArtifact {
   worktree_path?: string
   worktree_branch?: string
   [key: string]: unknown
+}
+
+/* ------------------------------------------------------------- Phase 7 */
+
+/** How a run is executed. */
+export type WorkflowMode = 'single' | 'multi_agent'
+
+/** One specialist profile of the multi-agent workflow. */
+export interface AgentProfile {
+  id: string
+  label: string
+  profile_id: string
+  allowed_packs: string[]
+  system_role_prompt: string
+  enabled: boolean
+}
+
+/** The kind of a durable project fact. */
+export type MemoryCategory = 'architecture' | 'convention' | 'known_issue' | 'decision'
+
+/** The approval state of a durable project fact. */
+export type MemoryStatus = 'approved' | 'proposed'
+
+/** One durable project fact. */
+export interface MemoryFact {
+  id: string
+  project_id: string
+  category: MemoryCategory
+  title: string
+  content: string
+  status: MemoryStatus
+  created_at: string
+  updated_at: string
+}
+
+/** A stored secret — only the name and the mask ever reach the client. */
+export interface SecretEntry {
+  name: string
+  masked: string
+  stored: boolean
+}
+
+/** The per-profile telemetry averages. */
+export interface TelemetryProfile {
+  profile_id: string
+  provider: string
+  runs: number
+  successes: number
+  failures: number
+  success_rate: number
+  avg_ttft_ms: number
+  avg_tokens_per_sec: number
+  prompt_tokens: number
+  completion_tokens: number
+  total_tokens: number
+  tool_calls: number
+  peak_vram_mb: number
+  workflow_modes: string[]
+}
+
+/** The telemetry summary of every model profile. */
+export interface TelemetrySummary {
+  profiles: TelemetryProfile[]
+  count: number
+  total_runs: number
+  total_successes: number
+  success_rate: number
+  total_prompt_tokens: number
+  total_completion_tokens: number
+  current_vram_mb: number
+  vram?: VramSnapshot
+}
+
+/** The result of a session compaction. */
+export interface CompactionResult {
+  session_id: string
+  compacted: boolean
+  reason?: string
+  source?: string
+  summary: string
+  compacted_messages?: number
+  deleted_messages?: number
+  kept_messages?: number
+  message_count: number
+}
+
+/** One step of a multi-agent workflow (shown in the chat timeline). */
+export interface SpecialistStep {
+  specialist: string
+  profileId: string
+  status: 'running' | 'completed' | 'failed'
+  isLocal: boolean
 }

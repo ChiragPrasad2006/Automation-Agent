@@ -31,8 +31,18 @@ from pydantic import BaseModel, Field
 from backend.automation.models import JobPermissions, TriggerType
 from backend.automation.scheduler import AutomationScheduler
 from backend.api.deps import get_automation_scheduler
+from backend.projects.git_manager import GitError, GitManager
 
 router = APIRouter(prefix="/api/automations", tags=["automations"])
+
+
+class CleanupWorktreeRequest(BaseModel):
+    """The body of ``POST /api/automations/runs/{run_id}/cleanup-worktree``."""
+
+    delete_branch: bool = Field(
+        default=False,
+        description="Also delete the agent/auto/<job>/<run> branch",
+    )
 
 
 class CreateJobRequest(BaseModel):
@@ -241,6 +251,65 @@ async def get_run_artifacts(
         "summary": run.get("summary") or "",
         "diff": (artifact or {}).get("diff", "") if isinstance(artifact, dict) else "",
         "error": run.get("error") or "",
+    }
+
+
+@router.post("/runs/{run_id}/cleanup-worktree")
+async def cleanup_worktree(
+    run_id: str,
+    payload: CleanupWorktreeRequest | None = None,
+    scheduler: AutomationScheduler = Depends(get_automation_scheduler),
+) -> dict[str, Any]:
+    """Remove the preserved worktree of a finished run (and optionally its branch).
+
+    A write job keeps its worktree around so the user can inspect the diff.
+    This endpoint removes it on request — the worktree directory *and* the
+    ``agent/auto/<job>/<run>`` branch, when ``delete_branch`` is set.
+    """
+    run = await scheduler.repository.get_automation_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Automation run not found")
+
+    worktree_path = str(run.get("worktree_path") or "")
+    if not worktree_path:
+        raise HTTPException(
+            status_code=409,
+            detail="This run has no worktree (read-only jobs and non-git projects do not use one)",
+        )
+
+    job_id = str(run.get("job_id") or "")
+    job = await scheduler.repository.get_automation_job(job_id) if job_id else None
+    project_id = str(run.get("project_id") or (job or {}).get("project_id") or "")
+    project = await scheduler.repository.get_project(project_id) if project_id else None
+    root = str((project or {}).get("root") or "")
+    if not root:
+        raise HTTPException(
+            status_code=409,
+            detail="The project of this run is not registered any more",
+        )
+
+    delete_branch = bool(payload.delete_branch) if payload else False
+    branch = str(run.get("worktree_branch") or "")
+    manager = GitManager(root)
+    try:
+        removed = manager.remove_worktree(worktree_path, delete_branch=delete_branch)
+    except GitError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    # ``remove_worktree`` returns False when the directory was already gone —
+    # the cleanup still succeeds (the user asked for it to be gone).
+    updated = await scheduler.repository.update_automation_run(
+        run_id, {"worktree_path": "", "worktree_branch": ""}
+    )
+    if updated:
+        await scheduler._emit_run_update(updated)
+    return {
+        "run_id": run_id,
+        "removed": removed,
+        "worktree_path": worktree_path,
+        "branch": branch,
+        "branch_deleted": delete_branch,
+        "run": updated,
     }
 
 

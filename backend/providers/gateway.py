@@ -14,8 +14,14 @@ from backend.providers.llama_manager import LlamaServerManager
 from backend.providers.openai_compat import OpenAICompatProvider
 from backend.providers.privacy import SecretRedactor
 from backend.providers.resource_scheduler import Priority, ResourceDeferred
+from backend.security.secrets import WindowsSecretStore, get_secret_store
 
 logger = logging.getLogger(__name__)
+
+
+def _api_key_env_name(profile: ModelProfile) -> str:
+    """The environment-variable name a profile's API key comes from."""
+    return str(getattr(profile, "api_key_env", "") or "")
 
 
 class CircuitState(str, Enum):
@@ -70,11 +76,30 @@ class ProviderRouter:
         profiles: dict[str, ModelProfile],
         llama_manager: LlamaServerManager,
         redactor: SecretRedactor | None = None,
+        secret_store: WindowsSecretStore | None = None,
     ) -> None:
         self.profiles = profiles
         self.llama_manager = llama_manager
         self.redactor = redactor or SecretRedactor()
+        # Phase 7 — the DPAPI vault.  A secret stored in the vault wins over
+        # the plaintext ``.env`` / environment value of the same name.
+        self.secret_store = secret_store
         self._providers: dict[str, ModelProvider] = {}
+
+    def resolve_api_key(self, profile: ModelProfile) -> str:
+        """The API key of a profile — the vault first, the config second.
+
+        The vault is keyed by the *environment variable name* the profile
+        uses (``DSH_API_KEY``, ``GEMINI_API_KEY``, ...), so the same name
+        that worked in ``.env`` keeps working — it is just encrypted now.
+        """
+        fallback = str(profile.api_key or "")
+        env_name = _api_key_env_name(profile)
+        if not env_name:
+            return fallback
+        store = self.secret_store or get_secret_store()
+        value = store.get(env_name)
+        return value or fallback
 
     def provider_for(self, profile: ModelProfile) -> ModelProvider:
         cached = self._providers.get(profile.id)
@@ -88,11 +113,13 @@ class ProviderRouter:
                 is_local=True,
             )
         elif profile.kind.value == "gemini":
-            provider = GeminiProvider(api_key=profile.api_key, model=profile.model)
+            provider = GeminiProvider(
+                api_key=self.resolve_api_key(profile), model=profile.model
+            )
         else:
             provider = OpenAICompatProvider(
                 base_url=profile.openai_base_url,
-                api_key=profile.api_key,
+                api_key=self.resolve_api_key(profile),
                 model=profile.model,
                 is_local=False,
             )
@@ -101,6 +128,10 @@ class ProviderRouter:
 
     def invalidate(self, profile_id: str) -> None:
         self._providers.pop(profile_id, None)
+
+    def invalidate_all(self) -> None:
+        """Clear cached provider instances so updated secrets take effect immediately."""
+        self._providers.clear()
 
 
 class ModelGateway:

@@ -2,9 +2,11 @@
 
 import { create, type StoreApi } from 'zustand'
 import { apiClient } from '../services/apiClient'
+import { resolveBackendBaseUrl } from '../config/env'
 import { WsClient, type WsStatus } from '../services/wsClient'
 import type {
   AgentEvent,
+  AgentProfile,
   ApprovalPreview,
   AutomationArtifact,
   AutomationJob,
@@ -15,6 +17,7 @@ import type {
   CapabilityPack,
   ChatMessage,
   Checkpoint,
+  CompactionResult,
   ContextPreview,
   DesktopStateStatus,
   DesktopStatus,
@@ -23,15 +26,21 @@ import type {
   McpServerStatus,
   McpServerUpdatePayload,
   McpTool,
+  MemoryCategory,
+  MemoryFact,
   ModelProfile,
   PersistedAgentState,
   Project,
+  SecretEntry,
   SessionSummary,
   SkillMetadata,
+  SpecialistStep,
+  TelemetrySummary,
   TimelineEntry,
   ToolCallPayload,
   ToolCard,
   VramSnapshot,
+  WorkflowMode,
 } from '../types'
 
 interface PendingApproval {
@@ -45,7 +54,13 @@ interface PendingApproval {
   mcpToolName?: string | null
 }
 
-export type AppView = 'chat' | 'models' | 'skills' | 'mcp' | 'automations'
+export type AppView =
+  | 'chat'
+  | 'models'
+  | 'skills'
+  | 'mcp'
+  | 'automations'
+  | 'settings'
 
 interface AgentState {
   view: AppView
@@ -102,6 +117,21 @@ interface AgentState {
   automationArtifacts: Record<string, AutomationArtifact | null>
   automationBusy: boolean
 
+  // Phase 7 — the multi-agent workflow, the project memory, the secret
+  // vault and the telemetry
+  workflowMode: WorkflowMode
+  setWorkflowMode: (mode: WorkflowMode) => void
+  specialistSteps: SpecialistStep[]
+  agentProfiles: AgentProfile[]
+  memoryFacts: MemoryFact[]
+  memoryBusy: boolean
+  compactionResult: CompactionResult | null
+  secrets: SecretEntry[]
+  secretsBusy: boolean
+  telemetry: TelemetrySummary | null
+  settingsTab: 'memory' | 'agents' | 'secrets' | 'telemetry'
+  setSettingsTab: (tab: 'memory' | 'agents' | 'secrets' | 'telemetry') => void
+
   bootstrap: () => Promise<void>
   selectSession: (sessionId: string) => Promise<void>
   newSession: () => Promise<void>
@@ -150,6 +180,28 @@ interface AgentState {
   refreshAutomationRuns: (jobId: string) => Promise<void>
   loadAutomationArtifacts: (runId: string) => Promise<void>
   acknowledgeAutomationNotification: (notificationId: string) => Promise<void>
+
+  /* --------------------------------------------------------- Phase 7 */
+  refreshAgentProfiles: () => Promise<void>
+  updateAgentProfile: (profile: Partial<AgentProfile> & { id: string }) => Promise<void>
+  refreshMemoryFacts: () => Promise<void>
+  createMemoryFact: (
+    fact: { title: string; content: string; category?: MemoryCategory },
+  ) => Promise<void>
+  updateMemoryFact: (
+    factId: string,
+    fact: Partial<{ title: string; content: string; category: MemoryCategory }>,
+  ) => Promise<void>
+  approveMemoryFact: (factId: string) => Promise<void>
+  rejectMemoryFact: (factId: string) => Promise<void>
+  deleteMemoryFact: (factId: string) => Promise<void>
+  compactSession: (useModel?: boolean) => Promise<void>
+  refreshSecrets: () => Promise<void>
+  setSecret: (name: string, value: string) => Promise<void>
+  deleteSecret: (name: string) => Promise<void>
+  refreshTelemetry: () => Promise<void>
+  exportConfig: () => Promise<void>
+  importConfig: () => Promise<void>
 }
 
 let wsClient: WsClient | null = null
@@ -362,10 +414,26 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   automationArtifacts: {},
   automationBusy: false,
 
+  workflowMode: 'single',
+  setWorkflowMode: (workflowMode) => set({ workflowMode, specialistSteps: [] }),
+  specialistSteps: [],
+  agentProfiles: [],
+  memoryFacts: [],
+  memoryBusy: false,
+  compactionResult: null,
+  secrets: [],
+  secretsBusy: false,
+  telemetry: null,
+  settingsTab: 'memory',
+  setSettingsTab: (settingsTab) => set({ settingsTab }),
+
   bootstrap: async () => {
     if (bootstrapPromise) return bootstrapPromise
     bootstrapPromise = (async () => {
     try {
+      // Inside the Tauri shell the backend listens on a dynamic port — the
+      // URL has to be resolved before the first request.
+      await resolveBackendBaseUrl()
       const [health, models, projects] = await Promise.all([
         apiClient.health(),
         apiClient.listModels(),
@@ -423,6 +491,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       enabledPacks: session?.enabled_packs ?? [],
       loadedSkills: session?.loaded_skills ?? [],
       contextPreview: null,
+      specialistSteps: [],
+      compactionResult: null,
     })
     try {
       const [{ messages }, sessionState] = await Promise.all([
@@ -489,7 +559,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   sendMessage: async (text: string) => {
     const trimmed = text.trim()
     if (!trimmed) return
-    const { activeSessionId, activeProfileId, runStatus } = get()
+    const { activeSessionId, activeProfileId, runStatus, workflowMode } = get()
     if (!activeSessionId) return
     if (runStatus === 'RUNNING' || runStatus === 'WAITING_APPROVAL') return
 
@@ -500,10 +570,16 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       ],
       streamingText: '',
       error: null,
+      specialistSteps: [],
     }))
 
     try {
-      const run = await apiClient.startRun(activeSessionId, trimmed, activeProfileId)
+      const run = await apiClient.startRun(
+        activeSessionId,
+        trimmed,
+        activeProfileId,
+        workflowMode,
+      )
       set({ runId: run.run_id, runStatus: run.status })
     } catch (err) {
       set({ error: err instanceof Error ? err.message : String(err) })
@@ -1086,6 +1162,223 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       set({ error: err instanceof Error ? err.message : String(err) })
     }
   },
+
+  /* --------------------------------------------------------- Phase 7 */
+
+  refreshAgentProfiles: async () => {
+    try {
+      const response = await apiClient.listAgentProfiles()
+      set({ agentProfiles: response.profiles })
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    }
+  },
+
+  updateAgentProfile: async (profile) => {
+    try {
+      const updated = await apiClient.updateAgentProfile(profile)
+      set((state) => ({
+        agentProfiles: state.agentProfiles.map((item) =>
+          item.id === updated.id ? updated : item,
+        ),
+      }))
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    }
+  },
+
+  refreshMemoryFacts: async () => {
+    const projectId = get().activeProjectId
+    if (!projectId) {
+      set({ memoryFacts: [] })
+      return
+    }
+    set({ memoryBusy: true })
+    try {
+      const response = await apiClient.listMemoryFacts(projectId)
+      set({ memoryFacts: response.facts })
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ memoryBusy: false })
+    }
+  },
+
+  createMemoryFact: async (fact) => {
+    const projectId = get().activeProjectId
+    if (!projectId) return
+    set({ memoryBusy: true })
+    try {
+      const created = await apiClient.createMemoryFact(projectId, fact)
+      set((state) => ({ memoryFacts: [created, ...state.memoryFacts] }))
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ memoryBusy: false })
+    }
+  },
+
+  updateMemoryFact: async (factId, fact) => {
+    const projectId = get().activeProjectId
+    if (!projectId) return
+    set({ memoryBusy: true })
+    try {
+      const updated = await apiClient.updateMemoryFact(projectId, factId, fact)
+      set((state) => ({
+        memoryFacts: state.memoryFacts.map((item) =>
+          item.id === updated.id ? updated : item,
+        ),
+      }))
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ memoryBusy: false })
+    }
+  },
+
+  approveMemoryFact: async (factId) => {
+    const projectId = get().activeProjectId
+    if (!projectId) return
+    try {
+      const updated = await apiClient.approveMemoryFact(projectId, factId)
+      set((state) => ({
+        memoryFacts: state.memoryFacts.map((item) =>
+          item.id === updated.id ? updated : item,
+        ),
+      }))
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    }
+  },
+
+  rejectMemoryFact: async (factId) => {
+    const projectId = get().activeProjectId
+    if (!projectId) return
+    try {
+      const updated = await apiClient.rejectMemoryFact(projectId, factId)
+      set((state) => ({
+        memoryFacts: state.memoryFacts.map((item) =>
+          item.id === updated.id ? updated : item,
+        ),
+      }))
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    }
+  },
+
+  deleteMemoryFact: async (factId) => {
+    const projectId = get().activeProjectId
+    if (!projectId) return
+    try {
+      await apiClient.deleteMemoryFact(projectId, factId)
+      set((state) => ({
+        memoryFacts: state.memoryFacts.filter((item) => item.id !== factId),
+      }))
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    }
+  },
+
+  compactSession: async (useModel = false) => {
+    const sessionId = get().activeSessionId
+    if (!sessionId) return
+    set({ memoryBusy: true })
+    try {
+      const result = await apiClient.compactSession(sessionId, 8, useModel)
+      set({ compactionResult: result })
+      // The compacted turns are gone — reload the history.
+      await get().selectSession(sessionId)
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ memoryBusy: false })
+    }
+  },
+
+  refreshSecrets: async () => {
+    set({ secretsBusy: true })
+    try {
+      const response = await apiClient.listSecrets()
+      set({ secrets: response.secrets })
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ secretsBusy: false })
+    }
+  },
+
+  setSecret: async (name, value) => {
+    set({ secretsBusy: true })
+    try {
+      await apiClient.putSecret(name, value)
+      await get().refreshSecrets()
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ secretsBusy: false })
+    }
+  },
+
+  deleteSecret: async (name) => {
+    set({ secretsBusy: true })
+    try {
+      await apiClient.deleteSecret(name)
+      set((state) => ({
+        secrets: state.secrets.filter((entry) => entry.name !== name),
+      }))
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      set({ secretsBusy: false })
+    }
+  },
+
+  refreshTelemetry: async () => {
+    try {
+      const telemetry = await apiClient.getTelemetrySummary()
+      set({ telemetry })
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    }
+  },
+
+  exportConfig: async () => {
+    try {
+      const config = await apiClient.exportSettings()
+      const blob = new Blob([JSON.stringify(config, null, 2)], {
+        type: 'application/json',
+      })
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = 'local-agent-config.json'
+      link.click()
+      URL.revokeObjectURL(url)
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    }
+  },
+
+  importConfig: async () => {
+    try {
+      const input = document.createElement('input')
+      input.type = 'file'
+      input.accept = 'application/json'
+      const file = await new Promise<File | null>((resolve) => {
+        input.onchange = () => resolve(input.files?.[0] ?? null)
+        input.click()
+      })
+      if (!file) return
+      const config = JSON.parse(await file.text()) as Record<string, unknown>
+      await apiClient.importSettings(config)
+      await Promise.all([
+        get().refreshAgentProfiles(),
+        get().refreshMemoryFacts(),
+      ])
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    }
+  },
 }))
 
 function connectWs(sessionId: string, set: SetState, get: GetState): void {
@@ -1289,6 +1582,75 @@ function handleEvent(event: AgentEvent, set: SetState, get: GetState): void {
           id: `skill-${event.run_id}-${skillName}`,
           role: 'system',
           content: `Skill loaded: ${skillName}`,
+          toolCards: [],
+        }),
+      }))
+      break
+    }
+    case 'agent.specialist_started': {
+      const payload = event.payload ?? {}
+      const specialist = (payload.specialist as string) ?? ''
+      if (!specialist) break
+      set((state) => ({
+        specialistSteps: [
+          ...state.specialistSteps.filter((step) => step.specialist !== specialist),
+          {
+            specialist,
+            profileId: (payload.profile_id as string) ?? '',
+            status: 'running',
+            isLocal: Boolean(payload.is_local),
+          },
+        ],
+        timeline: appendEntry(state.timeline, {
+          id: `specialist-${event.run_id}-${specialist}-started`,
+          role: 'system',
+          content: `Specialist started: ${specialist}`,
+          toolCards: [],
+        }),
+      }))
+      break
+    }
+    case 'agent.specialist_completed': {
+      const payload = event.payload ?? {}
+      const specialist = (payload.specialist as string) ?? ''
+      if (!specialist) break
+      set((state) => ({
+        specialistSteps: [
+          ...state.specialistSteps.filter((step) => step.specialist !== specialist),
+          {
+            specialist,
+            profileId: (payload.profile_id as string) ?? '',
+            status: ((payload.status as string) ?? 'completed') as SpecialistStep['status'],
+            isLocal: state.specialistSteps.find((s) => s.specialist === specialist)?.isLocal ?? false,
+          },
+        ],
+        timeline: appendEntry(state.timeline, {
+          id: `specialist-${event.run_id}-${specialist}-completed`,
+          role: 'system',
+          content: `Specialist finished: ${specialist}`,
+          toolCards: [],
+        }),
+      }))
+      break
+    }
+    case 'agent.workflow_started': {
+      set((state) => ({
+        timeline: appendEntry(state.timeline, {
+          id: `workflow-${event.run_id}-started`,
+          role: 'system',
+          content: 'Multi-agent workflow started',
+          toolCards: [],
+        }),
+        specialistSteps: [],
+      }))
+      break
+    }
+    case 'agent.workflow_completed': {
+      set((state) => ({
+        timeline: appendEntry(state.timeline, {
+          id: `workflow-${event.run_id}-completed`,
+          role: 'system',
+          content: 'Multi-agent workflow completed',
           toolCards: [],
         }),
       }))

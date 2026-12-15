@@ -113,6 +113,8 @@ class OpenAICompatProvider(ModelProvider):
                     )
                 tool_accumulator: dict[int, dict[str, Any]] = {}
                 finish_reason: str | None = None
+                prompt_tokens: int | None = None
+                completion_tokens: int | None = None
                 async for line in response.aiter_lines():
                     if not line or not line.startswith("data:"):
                         continue
@@ -123,6 +125,12 @@ class OpenAICompatProvider(ModelProvider):
                         chunk = json.loads(data)
                     except json.JSONDecodeError:
                         continue
+                    usage = chunk.get("usage")
+                    if isinstance(usage, dict):
+                        if usage.get("prompt_tokens") is not None:
+                            prompt_tokens = int(usage["prompt_tokens"])
+                        if usage.get("completion_tokens") is not None:
+                            completion_tokens = int(usage["completion_tokens"])
                     for choice in chunk.get("choices", []):
                         delta = choice.get("delta") or {}
                         text = delta.get("content")
@@ -162,4 +170,9 @@ class OpenAICompatProvider(ModelProvider):
                             arguments=arguments,
                         ),
                     )
-                yield ProviderDelta(type=DeltaType.DONE, finish_reason=finish_reason or "stop")
+                yield ProviderDelta(
+                    type=DeltaType.DONE,
+                    finish_reason=finish_reason or "stop",
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                )

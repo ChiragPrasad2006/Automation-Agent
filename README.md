@@ -1,18 +1,20 @@
-# Automation-Agent — Phase 2
+# Automation-Agent — Phase 7
 
 A local-first AI coding & automation platform.
 
 FastAPI + SQLite + WebSockets backend bound strictly to `127.0.0.1`, a supervised
 `llama.cpp` runtime, cloud provider adapters with secret redaction and a circuit
 breaker, a serializable agent state machine with a pause/resume approval flow,
-and a React + TypeScript + Vite frontend that is ready to be wrapped in Tauri.
+and a React + TypeScript + Vite frontend that ships as a Tauri desktop app.
 
-**Phase 2** adds the local coding agent: project workspaces with strict path
-containment, a filesystem/search/terminal tool pack, a four-tier permission
-manager with pre-approval diffs, and a Windows Job Object command runner that
-kills whole process trees and never leaks backend secrets to a subprocess.
+**Phase 7** adds the LangGraph multi-agent specialist workflows, the durable
+project memory with its session compaction, the Windows DPAPI secret vault, the
+per-run telemetry with the configuration import/export, and the Tauri v2 desktop
+shell.
 
-Status: see [`PHASE2_TODO.md`](PHASE2_TODO.md) for the tracked checklist.
+Status: see [`PHASE7_TODO.md`](PHASE7_TODO.md) for the tracked checklist.
+Phase 6 checklist: [`PHASE6_TODO.md`](PHASE6_TODO.md).
+Phase 2 checklist: [`PHASE2_TODO.md`](PHASE2_TODO.md).
 Phase 1 checklist: [`PHASE1_TODO.md`](PHASE1_TODO.md).
 Roadmap for later phases: [`Phases.txt`](Phases.txt).
 
@@ -25,23 +27,29 @@ backend/
   main.py                 FastAPI entrypoint (127.0.0.1:8000) + lifespan hooks
   config.py               Pydantic settings + config/models.yaml loader
   api/routes/             health, models, sessions, runs, projects, skills, context,
-                          automations (Phase 6)
+                          automations (Phase 6), agents, memory, settings (Phase 7)
   api/ws.py               /ws/sessions/{session_id} structured event stream
   core/                   state, events, context_builder, orchestrator
   providers/              base, llama_manager, openai_compat, gemini, privacy, gateway,
                           resource_scheduler (Phase 6 priority/VRAM queue)
   automation/             models, worker, scheduler (Phase 6 background jobs)
+  agents/                 models, registry, graph (Phase 7 LangGraph workflow)
+  memory/                 models, manager, compaction (Phase 7 project memory)
+  telemetry/              recorder (Phase 7 per-run metrics)
   execution/              win_job (shared Job Object), command_runner (safe runner)
   projects/               scanner, environment (interpreter), git_manager (checkpoints
                           + Phase 6 worktrees)
-  security/               workspace (path/secret/ignore guard), policy (4-tier manager)
+  security/               workspace (path/secret/ignore guard), policy (4-tier manager),
+                          secrets (Phase 7 DPAPI vault)
   skills/                 models, manager (SKILL.md discovery, ranking, loading)
   tools/                  registry, builtin_phase1, filesystem, git_tools,
                           terminal_tools, phase2 (registration), packs, discovery, context,
-                          automation_tools (Phase 6)
+                          automation_tools (Phase 6), memory_tools (Phase 7)
   storage/                db (aiosqlite), repository
 frontend/                 React 18 + TS + Vite (base './', Tauri-ready)
+src-tauri/                the Tauri v2 desktop shell (Phase 7)
 config/models.yaml        the 5 model profiles
+config/agents.yaml        the multi-agent specialist profiles (Phase 7)
 skills/global/            the global SKILL.md catalogue
 benchmarks/               tasks.yaml + the isolated task fixtures
 tests/                    pytest suite
@@ -771,10 +779,117 @@ approval runs with an **Acknowledge** button.
 
 ---
 
-## 13. Phase 6 boundaries
+## 13. Phase 7 — LangGraph multi-agent, project memory, DPAPI secrets, telemetry, Tauri
+
+Status: see [`PHASE7_TODO.md`](PHASE7_TODO.md) for the tracked checklist.
+456 tests pass (432 from Phase 1–6 + 24 new Phase 7 tests).
+
+### 13.1 Multi-Agent mode
+
+The chat input bar has a **Single Agent / Multi-Agent** toggle.  The single-agent
+path stays on the fast custom `Orchestrator`; the multi-agent path runs the
+LangGraph graph in `backend/agents/graph.py`:
+
+```text
+plan -> delegate_research -> delegate_code -> delegate_review -> synthesize
+```
+
+Every specialist delegates through the **existing** orchestrator machinery — the
+same gateway, the same tool registry, the same project policy and the same
+resource scheduler.  The secret redaction, the permission tiers, the approval
+flow and the VRAM priority therefore apply unchanged inside a multi-agent run:
+
+* a specialist's tool call goes through the ordinary tool handler, so a Tier 1+
+  call pauses the run for your approval;
+* a specialist only sees the packs of its own profile **intersected** with the
+  packs the session has enabled, and the tools the project policy denies are
+  filtered out;
+* a **local** specialist takes one of the single local GPU slots and runs one
+  question at a time; a **cloud** specialist takes a cloud slot and its questions
+  run concurrently.
+
+The specialists are configured in [`config/agents.yaml`](config/agents.yaml)
+(`researcher`, `coder`, `reviewer`, `desktop`) and can be edited at runtime
+through `GET`/`PATCH /api/agents/profiles`.  The chat timeline shows a step
+indicator per specialist, and the run emits the typed events
+`agent.workflow_started`, `agent.specialist_started`,
+`agent.specialist_completed` and `agent.workflow_completed`.
+
+### 13.2 Project memory & session compaction
+
+The **Settings → Memory** tab manages the durable facts of the workspace
+(architecture rules, conventions, known issues, decisions).
+
+* A fact is **proposed** first.  `memory.propose_fact` is a Tier 1 tool that
+  needs an approval and can never be auto-approved, so a model can never write
+  a fact straight into its own prompt.
+* Only the **approved** facts are injected into the pinned context section.
+  The block is sorted by `(category, id)` and carries no identifier and no
+  timestamp, so the KV-cache prefix stays reusable.
+* **Session compaction** (`POST /api/sessions/{id}/compact`) summarizes the
+  older turns into `sessions.compacted_summary` — with the deterministic
+  extractive summary by default, or with the model on request — and drops the
+  compacted rows so the context budget is reclaimed.
+
+### 13.3 DPAPI secret vault
+
+The **Settings → Secrets** tab stores the API keys encrypted with the Windows
+Data Protection API, bound to your Windows account:
+
+```powershell
+# The vault file is data/secrets.dpapi.json — it holds base64 ciphertext only.
+# The API returns the names and a mask, never the values.
+Invoke-RestMethod -Method Put -Uri http://127.0.0.1:8000/api/settings/secrets/DSH_API_KEY `
+  -ContentType 'application/json' -Body '{"value":"sk-..."}'
+```
+
+The vault takes precedence over the `.env` / environment value of the same
+name, and every stored value is registered with the redactor automatically — it
+is redacted from the next request onwards.
+
+### 13.4 Telemetry & config import/export
+
+The **Settings → Telemetry** tab shows the per-profile metrics of the finished
+runs: the runs, the success rate, the average TTFT, the average tokens/second
+and the peak VRAM.  The token counts come from the provider when it reports
+them and from the context builder's estimator otherwise.
+
+**Export** writes the model profiles (without their API keys), the agent
+profiles, the MCP server templates, the project memory and the permission
+policies to a JSON file.  **Import** applies such a file.  A raw secret is
+never part of an export — the vault is local to the machine.
+
+### 13.5 Tauri desktop shell
+
+`src-tauri/` wraps the SPA and the backend as an installable Windows app:
+
+```powershell
+# The Rust toolchain is required (https://rustup.rs).
+cd src-tauri
+cargo check
+cargo tauri build
+```
+
+The shell picks a free localhost port (8000 preferred), spawns
+`python -m backend.main` through the configured Python interpreter
+(`LOCAL_AGENT_PYTHON`, `.venv`, or `python`), polls `/api/health` and exposes the
+`get_backend_url` command.  `frontend/src/config/env.ts` detects Tauri through
+`window.__TAURI_INTERNALS__` and resolves the backend URL before the first
+request — the regular browser mode is completely unaffected.  Closing the
+window kills the backend, which tears down the `llama-server.exe`, MCP server
+and desktop-controller children through their Job Objects.
+
+> **Note:** `cargo check` passes cleanly with the `stable-x86_64-pc-windows-gnu`
+> toolchain (`rustc 1.100.1`). Building with the `x86_64-pc-windows-msvc` target
+> additionally requires the Windows 10/11 SDK (`kernel32.lib`).
+
+---
+
+## 14. Phase 6 boundaries
 
 Deliberately **not** implemented yet — they belong to later phases:
-LangGraph multi-agent graphs, LanceDB vector memory, Windows Credential
-Manager/DPAPI and Tauri Rust bindings.  `AgentState` is the contract a future
-LangGraph graph will wrap, and `frontend/src/config/env.ts` centralises every
-URL so a Tauri sidecar can inject a dynamic port.
+LanceDB vector memory and the Windows Credential Manager.  The LangGraph
+multi-agent graphs, the DPAPI secret vault and the Tauri Rust bindings are
+Phase 7 and are described above.  `AgentState` is the contract the LangGraph
+graph wraps, and `frontend/src/config/env.ts` centralises every URL so the
+Tauri shell can inject a dynamic port.

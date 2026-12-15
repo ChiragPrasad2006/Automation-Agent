@@ -50,6 +50,7 @@ from backend.mcp.models import (
     wire_argument_names,
 )
 from backend.security.policy import McpTierRegistry, get_mcp_tier_registry
+from backend.security.secrets import WindowsSecretStore, get_secret_store
 from backend.tools.packs import (
     PACK_MCP_PREFIX,
     CapabilityPack,
@@ -213,12 +214,16 @@ class McpManager:
         config_path: Path | str | None = None,
         environ: Mapping[str, str] | None = None,
         tier_registry: McpTierRegistry | None = None,
+        secret_store: WindowsSecretStore | None = None,
     ) -> None:
         self.registry = registry
         self.repository = repository
         self.event_bus = event_bus
         self.config_path = Path(config_path or DEFAULT_CONFIG_PATH)
         self.environ = environ
+        # Phase 7 — the DPAPI vault.  A secret stored in the vault wins over
+        # the plaintext environment value of the same name.
+        self.secret_store = secret_store
         # The live per-tool tiers of the connected MCP servers.  The
         # permission manager merges them, so an MCP tool is governed by the
         # same project/global policy as a native tool.
@@ -231,6 +236,24 @@ class McpManager:
         self._lock = asyncio.Lock()
 
     # ------------------------------------------------------------------ config
+    def _resolved_environ(self, config: McpServerConfig) -> Mapping[str, str]:
+        """The environment of an MCP server — the vault first.
+
+        The MCP configuration only stores the *names* of the environment
+        variables it needs.  Their values come from the DPAPI vault when the
+        vault holds them, and from the process environment otherwise.
+        """
+        source: dict[str, str] = dict(self.environ or os.environ)
+        store = self.secret_store or get_secret_store()
+        for ref in (*config.env_refs, *config.headers_env_refs):
+            name = str(ref).strip()
+            if not name:
+                continue
+            value = store.get(name)
+            if value:
+                source[name] = value
+        return source
+
     async def load_configs(self) -> dict[str, McpServerConfig]:
         """Merge the YAML templates with the persisted SQLite overrides.
 
@@ -339,7 +362,9 @@ class McpManager:
             if existing is not None and existing.connected:
                 return existing.state
 
-            client = McpClient(config, environ=self.environ)
+            client = McpClient(
+                config, environ=self._resolved_environ(config)
+            )
             self._clients[config.server_id] = client
             state = await client.connect()
             self._states[config.server_id] = state

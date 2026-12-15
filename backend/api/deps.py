@@ -10,8 +10,10 @@ from backend.core.events import EventBus
 from backend.core.orchestrator import Orchestrator
 from backend.desktop.manager import DesktopControllerManager
 from backend.mcp.manager import McpManager
+from backend.memory.manager import ProjectMemoryManager
 from backend.providers.gateway import ModelGateway, ProviderRouter, VramTelemetry
 from backend.providers.llama_manager import LlamaServerManager
+from backend.security.secrets import WindowsSecretStore
 from backend.skills.manager import SkillManager
 from backend.skills.manager import get_skill_manager as get_default_skill_manager
 from backend.storage.repository import Repository
@@ -90,3 +92,23 @@ def get_automation_scheduler(request: Request) -> AutomationScheduler:
             status_code=503, detail="The automation subsystem is not initialised"
         )
     return scheduler
+
+
+def get_memory_manager(request: Request) -> ProjectMemoryManager:
+    """The durable project memory of the running backend."""
+    manager = getattr(request.app.state, "memory_manager", None)
+    if manager is None:
+        raise HTTPException(
+            status_code=503, detail="The project memory is not initialised"
+        )
+    return manager
+
+
+def get_secret_store(request: Request) -> WindowsSecretStore:
+    """The DPAPI secret vault of the running backend."""
+    store = getattr(request.app.state, "secret_store", None)
+    if store is None:
+        raise HTTPException(
+            status_code=503, detail="The secret vault is not initialised"
+        )
+    return store

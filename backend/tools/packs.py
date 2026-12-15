@@ -143,6 +143,9 @@ PACK_DEFINITIONS: dict[str, CapabilityPack] = {
             "filesystem.read_file",
             "filesystem.edit_file",
             "filesystem.create_file",
+            # Phase 7 — the durable project memory.
+            "memory.list_facts",
+            "memory.propose_fact",
         ),
         always_loaded=True,
     ),

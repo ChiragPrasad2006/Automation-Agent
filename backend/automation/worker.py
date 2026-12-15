@@ -333,7 +333,68 @@ class AutomationWorker:
                 error=str(exc),
             )
 
-    # ----------------------------------------------------------------- outcomes
+    # ---------------------------------------------------------------- outcomes
+    async def sync_resumed_run(self, state: AgentState) -> None:
+        """Sync the parent ``automation_runs`` row after a paused run resumed.
+
+        A background run that paused for approval leaves its parent row in
+        ``waiting_approval``.  When the user approves or rejects the pending
+        tool call in Chat, the run continues in the *same* background session
+        — the worker that created the row is long gone, so nobody would ever
+        move the row out of ``waiting_approval``.
+
+        This hook is the post-resume counterpart: it reads the final agent
+        state and writes the matching terminal status onto the parent row.
+        """
+        session_id = str(state.session_id or "")
+        if not session_id:
+            return
+        run = await self.repository.find_automation_run_by_session(
+            session_id, status=AutomationRunStatus.WAITING_APPROVAL.value
+        )
+        if run is None:
+            return
+
+        if state.status is RunStatus.WAITING_APPROVAL:
+            # Another tool call in the same run paused for approval — keep the
+            # parent row in ``waiting_approval`` instead of marking it failed.
+            return
+        if state.status is RunStatus.COMPLETED:
+            status = AutomationRunStatus.COMPLETED
+        elif state.status is RunStatus.CANCELLED:
+            status = AutomationRunStatus.CANCELLED
+        else:
+            status = AutomationRunStatus.FAILED
+
+        summary = self._summarize(state)
+        await self.repository.update_automation_run(
+            run["id"],
+            {
+                "status": status.value,
+                "summary": summary,
+                "error": state.error or "",
+                "finished_at": utc_now(),
+            },
+        )
+        # Keep the artifact in step with the row — the run row is the contract
+        # the UI reads, so the artifact must not claim the old status.
+        artifact_path = str(run.get("artifact_path") or "")
+        if artifact_path:
+            try:
+                path = Path(artifact_path)
+                if path.exists():
+                    payload = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(payload, dict):
+                        payload["status"] = status.value
+                        payload["summary"] = summary
+                        payload["waiting_approval"] = False
+                        path.write_text(
+                            json.dumps(payload, ensure_ascii=False, indent=2, default=str),
+                            encoding="utf-8",
+                        )
+            except (OSError, json.JSONDecodeError) as exc:  # noqa: BLE001
+                logger.warning("Could not refresh the artifact of run %s: %s", run["id"], exc)
+
     async def _finish_run(
         self,
         run_id: str,

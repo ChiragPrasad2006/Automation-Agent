@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from backend.api.deps import get_orchestrator, get_repository
+from backend.agents.models import WorkflowMode
 from backend.core.orchestrator import Orchestrator
 from backend.storage.repository import Repository
 
@@ -18,6 +19,9 @@ class StartRunRequest(BaseModel):
     session_id: str
     message: str
     profile_id: str = ""
+    #: ``single`` runs the fast custom orchestrator loop; ``multi_agent``
+    #: runs the Phase 7 LangGraph specialist workflow.
+    workflow_mode: WorkflowMode = WorkflowMode.SINGLE
 
 
 class RejectRequest(BaseModel):
@@ -38,6 +42,7 @@ async def start_run(
         session_id=payload.session_id,
         user_message=payload.message,
         profile_id=payload.profile_id,
+        workflow_mode=payload.workflow_mode.value,
     )
     orchestrator.start_background(state)
     return {
@@ -45,6 +50,7 @@ async def start_run(
         "session_id": state.session_id,
         "status": state.status.value,
         "profile_id": state.profile_id,
+        "workflow_mode": state.workflow_mode,
     }
 
 

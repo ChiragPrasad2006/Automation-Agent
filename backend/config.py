@@ -31,6 +31,10 @@ class ModelProfile(BaseModel):
     model: str = ""
     base_url: str = ""
     api_key: str = ""
+    #: The name of the environment variable the API key comes from
+    #: (``DSH_API_KEY``, ``GEMINI_API_KEY``, ...).  Phase 7 uses it to look
+    #: the key up in the DPAPI vault first.
+    api_key_env: str = ""
     model_path: str = ""
     server_path: str = ""
     host: str = "127.0.0.1"
@@ -158,6 +162,7 @@ def load_profiles(settings: Settings) -> dict[str, ModelProfile]:
         server_path = ""
         base_url = ""
         api_key = ""
+        api_key_env = ""
         model = str(entry.get("model") or "")
 
         if kind is ProfileKind.LLAMA:
@@ -171,10 +176,12 @@ def load_profiles(settings: Settings) -> dict[str, ModelProfile]:
             )
         elif kind is ProfileKind.OPENAI_COMPAT:
             base_url = _env(str(entry.get("base_url_env") or "")) or settings.dsh_api_base_url
-            api_key = _env(str(entry.get("api_key_env") or "")) or settings.dsh_api_key
+            api_key_env = str(entry.get("api_key_env") or "DSH_API_KEY")
+            api_key = _env(api_key_env) or settings.dsh_api_key
             model = _env(str(entry.get("model_env") or "")) or model or settings.dsh_model
         else:
-            api_key = _env(str(entry.get("api_key_env") or "")) or settings.gemini_api_key
+            api_key_env = str(entry.get("api_key_env") or "GEMINI_API_KEY")
+            api_key = _env(api_key_env) or settings.gemini_api_key
             model = _env(str(entry.get("model_env") or "")) or model or settings.gemini_model
 
         host = _env(str(entry.get("host_env") or "")) or settings.llama_host
@@ -194,6 +201,7 @@ def load_profiles(settings: Settings) -> dict[str, ModelProfile]:
             model=model,
             base_url=base_url,
             api_key=api_key,
+            api_key_env=api_key_env,
             model_path=model_path,
             server_path=server_path,
             host=host,

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import aiosqlite
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -177,6 +177,54 @@ CREATE TABLE IF NOT EXISTS notifications (
 );
 
 CREATE INDEX IF NOT EXISTS idx_notifications_ack ON notifications(acknowledged, created_at);
+
+-- Phase 7 — the durable project memory.  Only the facts with
+-- status = 'approved' are injected into the pinned context section.
+CREATE TABLE IF NOT EXISTS project_memory (
+    id          TEXT PRIMARY KEY,
+    project_id  TEXT NOT NULL DEFAULT '',
+    category    TEXT NOT NULL DEFAULT 'architecture',
+    title       TEXT NOT NULL DEFAULT '',
+    content     TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'proposed',
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_project_memory_project
+    ON project_memory(project_id, category, id);
+
+-- Phase 7 — the per-run telemetry rows.
+CREATE TABLE IF NOT EXISTS telemetry_runs (
+    id               TEXT PRIMARY KEY,
+    run_id           TEXT NOT NULL DEFAULT '',
+    profile_id       TEXT NOT NULL DEFAULT '',
+    provider         TEXT NOT NULL DEFAULT '',
+    workflow_mode    TEXT NOT NULL DEFAULT 'single',
+    ttft_ms          INTEGER NOT NULL DEFAULT 0,
+    tokens_per_sec   REAL NOT NULL DEFAULT 0,
+    prompt_tokens    INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    tool_calls       INTEGER NOT NULL DEFAULT 0,
+    peak_vram_mb     INTEGER NOT NULL DEFAULT 0,
+    status           TEXT NOT NULL DEFAULT 'completed',
+    created_at       TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_telemetry_runs_profile
+    ON telemetry_runs(profile_id, created_at);
+
+-- Phase 7 — the specialist profiles (LangGraph multi-agent delegation).
+CREATE TABLE IF NOT EXISTS agent_profiles (
+    id                 TEXT PRIMARY KEY,
+    label              TEXT NOT NULL DEFAULT '',
+    profile_id         TEXT NOT NULL DEFAULT '',
+    allowed_packs_json TEXT NOT NULL DEFAULT '[]',
+    system_role_prompt TEXT NOT NULL DEFAULT '',
+    enabled            INTEGER NOT NULL DEFAULT 1,
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL
+);
 """
 
 
@@ -189,6 +237,7 @@ async def init_db(db_path: Path | str) -> None:
         await conn.executescript(SCHEMA)
         await _migrate_sessions(conn)
         await _migrate_phase3(conn)
+        await _migrate_phase7(conn)
         await conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         await conn.commit()
 
@@ -221,6 +270,21 @@ async def _migrate_phase3(conn: aiosqlite.Connection) -> None:
         if column not in columns:
             await conn.execute(f"ALTER TABLE sessions ADD COLUMN {column} {definition}")
 
+
+
+async def _migrate_phase7(conn: aiosqlite.Connection) -> None:
+    """Idempotently add the Phase 7 session column.
+
+    ``compacted_summary`` holds the extractive (or model-written) summary of
+    the older turns of a session.  It is written by the compaction endpoint
+    and injected into the context in place of the compacted turns.
+    """
+    cursor = await conn.execute("PRAGMA table_info(sessions)")
+    columns = {row[1] for row in await cursor.fetchall()}
+    if "compacted_summary" not in columns:
+        await conn.execute(
+            "ALTER TABLE sessions ADD COLUMN compacted_summary TEXT NOT NULL DEFAULT ''"
+        )
 
 
 def current_schema_version(db_path: Path | str) -> int:

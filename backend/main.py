@@ -7,18 +7,28 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any, AsyncIterator
+
+# Allow direct invocation (`python backend/main.py`) from the repo root.
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.api.routes import health, models, projects, runs, sessions
+from backend.api.routes import agents as agents_routes
 from backend.api.routes import context as context_routes
 from backend.api.routes import desktop as desktop_routes
 from backend.api.routes import automations as automations_routes
 from backend.api.routes import mcp as mcp_routes
+from backend.api.routes import memory as memory_routes
+from backend.api.routes import settings as settings_routes
 from backend.api.routes import skills as skills_routes
 from backend.api.ws import router as ws_router
 from backend.automation.scheduler import AutomationScheduler
@@ -28,18 +38,22 @@ from backend.core.events import EventBus
 from backend.core.orchestrator import Orchestrator
 from backend.desktop.manager import DesktopControllerManager
 from backend.mcp.manager import McpManager
+from backend.memory.manager import ProjectMemoryManager
 from backend.providers.gateway import ModelGateway, ProviderRouter, VramTelemetry
 from backend.providers.llama_manager import LlamaServerManager
 from backend.providers.privacy import SecretRedactor
 from backend.providers.resource_scheduler import ResourceScheduler, build_free_vram_probe
 from backend.security.policy import PermissionManager
+from backend.security.secrets import WindowsSecretStore
 from backend.skills.manager import get_skill_manager
 from backend.storage.db import init_db
 from backend.storage.repository import Repository
+from backend.telemetry.recorder import TelemetryRecorder
 from backend.tools.automation_tools import register_automation_tools
 from backend.tools.builtin_phase1 import register_builtin_tools
 from backend.tools.desktop_tools import register_desktop_tools
 from backend.tools.discovery import register_discovery_tools
+from backend.tools.memory_tools import register_memory_tools
 from backend.tools.packs import register_automation_pack
 from backend.tools.phase2 import register_phase2_tools
 from backend.tools.registry import ToolRegistry
@@ -67,7 +81,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         llama_manager = LlamaServerManager(log_dir=db_path.parent / "logs")
         vram = VramTelemetry()
         redactor = SecretRedactor()
-        router = ProviderRouter(profiles, llama_manager, redactor)
+        # Phase 7 — the DPAPI secret vault.  It is bound to the current
+        # Windows user, so the file is useless to any other account.
+        secret_store = WindowsSecretStore(db_path.parent / "secrets.dpapi.json")
+        # Every stored secret is redacted from the next request onwards.
+        redactor.register_vault(secret_store)
+        router = ProviderRouter(
+            profiles, llama_manager, redactor, secret_store=secret_store
+        )
         # Phase 6 — the priority resource scheduler.  Local inference takes
         # a GPU slot, background jobs wait behind interactive requests and
         # the VRAM guard defers them when the card is short on memory.
@@ -92,6 +113,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         register_phase2_tools(registry)
         register_discovery_tools(registry)
+        # Phase 7 — the durable project memory.
+        memory_manager = ProjectMemoryManager(repository)
+        register_memory_tools(registry, manager=memory_manager)
+        # Phase 7 — the per-run telemetry.
+        telemetry_recorder = TelemetryRecorder(repository)
 
         desktop_manager = DesktopControllerManager(
             event_bus=event_bus,
@@ -113,6 +139,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             repository=repository,
             event_bus=event_bus,
             config_path=resolved.resolved_mcp_config_path(),
+            secret_store=secret_store,
         )
 
         orchestrator = Orchestrator(
@@ -126,6 +153,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             skill_manager=skill_manager,
             redactor=redactor,
             resource_scheduler=resource_scheduler,
+            memory_manager=memory_manager,
+            telemetry_recorder=telemetry_recorder,
+            vram_provider=vram.snapshot,
         )
         desktop_manager.attach_orchestrator(orchestrator)
 
@@ -142,6 +172,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             event_bus=event_bus,
         )
         orchestrator.automation_scheduler = automation_scheduler
+        # Phase 7 — the post-resume hook: the worker syncs the parent
+        # ``automation_runs`` row when a paused background run resumes.
+        orchestrator.automation_worker = automation_worker
         register_automation_pack(available=True)
         register_automation_tools(registry)
 
@@ -162,6 +195,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.resource_scheduler = resource_scheduler
         app.state.automation_scheduler = automation_scheduler
         app.state.automation_worker = automation_worker
+        # Phase 7 — the project memory, the secret vault and the telemetry.
+        app.state.memory_manager = memory_manager
+        app.state.secret_store = secret_store
+        app.state.telemetry_recorder = telemetry_recorder
 
         telemetry_task = asyncio.create_task(_vram_loop(app, event_bus))
         app.state.telemetry_task = telemetry_task
@@ -218,7 +255,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
 
-    # Local-only dev client (Vite dev server) — no external origins.
+    # Local-only dev client (Vite dev server) + Tauri WebView origins.
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[
@@ -226,6 +263,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "http://localhost:5173",
             "http://127.0.0.1:4173",
             "http://localhost:4173",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "tauri://localhost",
         ],
         allow_credentials=True,
         allow_methods=["*"],
@@ -242,6 +282,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(mcp_routes.router)
     app.include_router(desktop_routes.router)
     app.include_router(automations_routes.router)
+    # Phase 7 — the multi-agent profiles, the project memory, the secret
+    # vault, the telemetry and the configuration import/export.
+    app.include_router(agents_routes.router)
+    app.include_router(memory_routes.router)
+    app.include_router(settings_routes.router)
     app.include_router(ws_router)
     return app
 

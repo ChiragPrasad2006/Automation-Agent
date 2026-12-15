@@ -2,6 +2,7 @@
 
 import { apiUrl } from '../config/env'
 import type {
+  AgentProfile,
   AutomationArtifact,
   AutomationJob,
   AutomationJobCreatePayload,
@@ -11,6 +12,7 @@ import type {
   CapabilityPack,
   Checkpoint,
   ChatMessage,
+  CompactionResult,
   ContextPreview,
   DesktopStatus,
   McpLifecycleResponse,
@@ -19,12 +21,18 @@ import type {
   McpServerListResponse,
   McpServerToolsResponse,
   McpServerUpdatePayload,
+  MemoryCategory,
+  MemoryFact,
+  MemoryStatus,
   ModelProfile,
   PersistedAgentState,
   Project,
+  SecretEntry,
   SessionSummary,
   SkillMetadata,
+  TelemetrySummary,
   VramSnapshot,
+  WorkflowMode,
 } from '../types'
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -64,6 +72,7 @@ export interface StartRunResponse {
   session_id: string
   status: string
   profile_id: string
+  workflow_mode: string
 }
 
 export const apiClient = {
@@ -111,10 +120,15 @@ export const apiClient = {
     return (await response.json()) as PersistedAgentState
   },
 
-  startRun: (sessionId: string, message: string, profileId = '') =>
+  startRun: (sessionId: string, message: string, profileId = '', workflowMode: WorkflowMode = 'single') =>
     request<StartRunResponse>('/api/runs', {
       method: 'POST',
-      body: JSON.stringify({ session_id: sessionId, message, profile_id: profileId }),
+      body: JSON.stringify({
+        session_id: sessionId,
+        message,
+        profile_id: profileId,
+        workflow_mode: workflowMode,
+      }),
     }),
 
   approveRun: (runId: string) =>
@@ -371,4 +385,105 @@ export const apiClient = {
 
   getAutomationSchedulerStatus: () =>
     request<AutomationSchedulerStatus>('/api/automations/scheduler/status'),
+
+  cleanupAutomationWorktree: (runId: string, deleteBranch = false) =>
+    request<{
+      run_id: string
+      removed: boolean
+      worktree_path: string
+      branch: string
+      branch_deleted: boolean
+    }>(`/api/automations/runs/${encodeURIComponent(runId)}/cleanup-worktree`, {
+      method: 'POST',
+      body: JSON.stringify({ delete_branch: deleteBranch }),
+    }),
+
+  /* --------------------------------------------------------- Phase 7 */
+
+  listAgentProfiles: () =>
+    request<{ profiles: AgentProfile[]; count: number }>('/api/agents/profiles'),
+
+  updateAgentProfile: (profile: Partial<AgentProfile> & { id: string }) =>
+    request<AgentProfile>('/api/agents/profiles', {
+      method: 'PATCH',
+      body: JSON.stringify(profile),
+    }),
+
+  listMemoryFacts: (projectId: string, status = '', category = '') => {
+    const params = new URLSearchParams()
+    if (status) params.set('status', status)
+    if (category) params.set('category', category)
+    const query = params.toString()
+    return request<{ facts: MemoryFact[]; count: number; project_id: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}/memory${query ? `?${query}` : ''}`,
+    )
+  },
+
+  createMemoryFact: (
+    projectId: string,
+    fact: { title: string; content: string; category?: MemoryCategory; status?: MemoryStatus },
+  ) =>
+    request<MemoryFact>(`/api/projects/${encodeURIComponent(projectId)}/memory`, {
+      method: 'POST',
+      body: JSON.stringify(fact),
+    }),
+
+  updateMemoryFact: (
+    projectId: string,
+    factId: string,
+    fact: Partial<{ title: string; content: string; category: MemoryCategory; status: MemoryStatus }>,
+  ) =>
+    request<MemoryFact>(
+      `/api/projects/${encodeURIComponent(projectId)}/memory/${encodeURIComponent(factId)}`,
+      { method: 'PATCH', body: JSON.stringify(fact) },
+    ),
+
+  deleteMemoryFact: (projectId: string, factId: string) =>
+    request<{ deleted: boolean; fact_id: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}/memory/${encodeURIComponent(factId)}`,
+      { method: 'DELETE' },
+    ),
+
+  approveMemoryFact: (projectId: string, factId: string) =>
+    request<MemoryFact>(
+      `/api/projects/${encodeURIComponent(projectId)}/memory/${encodeURIComponent(factId)}/approve`,
+      { method: 'POST' },
+    ),
+
+  rejectMemoryFact: (projectId: string, factId: string) =>
+    request<MemoryFact>(
+      `/api/projects/${encodeURIComponent(projectId)}/memory/${encodeURIComponent(factId)}/reject`,
+      { method: 'POST' },
+    ),
+
+  compactSession: (sessionId: string, keepRecent = 8, useModel = false) =>
+    request<CompactionResult>(`/api/sessions/${encodeURIComponent(sessionId)}/compact`, {
+      method: 'POST',
+      body: JSON.stringify({ keep_recent: keepRecent, use_model: useModel }),
+    }),
+
+  listSecrets: () =>
+    request<{ secrets: SecretEntry[]; count: number; mask: string }>('/api/settings/secrets'),
+
+  putSecret: (name: string, value: string) =>
+    request<{ name: string; masked: string; stored: boolean }>(
+      `/api/settings/secrets/${encodeURIComponent(name)}`,
+      { method: 'PUT', body: JSON.stringify({ value }) },
+    ),
+
+  deleteSecret: (name: string) =>
+    request<{ name: string; deleted: boolean }>(
+      `/api/settings/secrets/${encodeURIComponent(name)}`,
+      { method: 'DELETE' },
+    ),
+
+  getTelemetrySummary: () => request<TelemetrySummary>('/api/telemetry/summary'),
+
+  exportSettings: () => request<Record<string, unknown>>('/api/settings/export'),
+
+  importSettings: (config: Record<string, unknown>) =>
+    request<{ imported: Record<string, number>; secrets_imported: number }>(
+      '/api/settings/import',
+      { method: 'POST', body: JSON.stringify({ config }) },
+    ),
 }

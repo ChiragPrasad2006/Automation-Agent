@@ -123,7 +123,17 @@ class GeminiProvider(ModelProvider):
         stream = await client.aio.models.generate_content_stream(
             model=request.model or self.model, contents=contents, config=config
         )
+        prompt_tokens: int | None = None
+        completion_tokens: int | None = None
         async for chunk in stream:
+            usage = getattr(chunk, "usage_metadata", None)
+            if usage is not None:
+                pt = getattr(usage, "prompt_token_count", None)
+                ct = getattr(usage, "candidates_token_count", None)
+                if pt is not None:
+                    prompt_tokens = int(pt)
+                if ct is not None:
+                    completion_tokens = int(ct)
             text = getattr(chunk, "text", None)
             if text:
                 yield ProviderDelta(type=DeltaType.TEXT, text=text)
@@ -138,7 +148,12 @@ class GeminiProvider(ModelProvider):
                         arguments=arguments,
                     ),
                 )
-        yield ProviderDelta(type=DeltaType.DONE, finish_reason="stop")
+        yield ProviderDelta(
+            type=DeltaType.DONE,
+            finish_reason="stop",
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        )
 
     async def close(self) -> None:
         client = self._client

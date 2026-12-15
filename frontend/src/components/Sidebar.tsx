@@ -103,7 +103,7 @@ export function Sidebar(): JSX.Element {
       <div className="sidebar-brand">
         <span className="brand-mark">◈</span>
         <span className="brand-text">Local Agent</span>
-        <span className="brand-phase">Phase 2</span>
+        <span className="brand-phase">Phase 7</span>
       </div>
 
       <button className="new-chat" onClick={() => void newSession()}>
@@ -145,6 +145,12 @@ export function Sidebar(): JSX.Element {
               {unreadNotifications}
             </span>
           )}
+        </button>
+        <button
+          className={`nav-item ${view === 'settings' ? 'nav-item-active' : ''}`}
+          onClick={() => setView('settings')}
+        >
+          Settings
         </button>
       </nav>
 

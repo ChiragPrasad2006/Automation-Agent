@@ -22,3 +22,6 @@ pillow>=12.0
 # Phase 6 - background automation and the persistent scheduler
 apscheduler>=3.10,<4.0
 watchdog>=4.0
+
+# Phase 7 - LangGraph multi-agent delegation, project memory, DPAPI secrets, telemetry
+langgraph>=0.2

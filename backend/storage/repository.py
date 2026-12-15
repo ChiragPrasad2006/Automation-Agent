@@ -105,6 +105,7 @@ class Repository:
         item["dynamic_discovery_enabled"] = bool(
             item.pop("dynamic_discovery_enabled", 1)
         )
+        item["compacted_summary"] = str(item.pop("compacted_summary", "") or "")
         return item
 
     async def update_session(self, session_id: str, **fields: Any) -> None:
@@ -128,6 +129,8 @@ class Repository:
             updates["dynamic_discovery_enabled"] = (
                 1 if fields["dynamic_discovery_enabled"] else 0
             )
+        if "compacted_summary" in fields and fields["compacted_summary"] is not None:
+            updates["compacted_summary"] = str(fields["compacted_summary"])
         if not updates:
             return
         assignments = ", ".join(f"{k} = ?" for k in updates)
@@ -213,6 +216,21 @@ class Repository:
             "tool_calls": tool_calls or [],
             "created_at": now,
         }
+
+    async def delete_messages_before(self, session_id: str, seq: int) -> int:
+        """Delete the messages of a session up to (and including) ``seq``.
+
+        Used by the Phase 7 session compaction: the compacted turns are
+        replaced by the summary stored in ``sessions.compacted_summary``, so
+        the old rows are removed to reclaim the context budget.
+        """
+        async with self._session() as conn:
+            cursor = await conn.execute(
+                "DELETE FROM messages WHERE session_id = ? AND seq <= ?",
+                (str(session_id), int(seq)),
+            )
+            await conn.commit()
+            return max(0, int(cursor.rowcount or 0))
 
     async def list_messages(self, session_id: str) -> list[dict[str, Any]]:
         async with self._session() as conn:
@@ -877,6 +895,34 @@ class Repository:
             row = await cursor.fetchone()
         return dict(row) if row else None
 
+    async def find_automation_run_by_session(
+        self, session_id: str, status: str = ""
+    ) -> dict[str, Any] | None:
+        """The newest automation run of a background session.
+
+        The background session id is the link between an agent run and its
+        parent ``automation_runs`` row — the run id itself is not stored on
+        the agent side.
+        """
+        key = str(session_id)
+        if not key:
+            return None
+        async with self._session() as conn:
+            if status:
+                cursor = await conn.execute(
+                    "SELECT * FROM automation_runs WHERE session_id = ? AND status = ?"
+                    " ORDER BY created_at DESC LIMIT 1",
+                    (key, str(status)),
+                )
+            else:
+                cursor = await conn.execute(
+                    "SELECT * FROM automation_runs WHERE session_id = ?"
+                    " ORDER BY created_at DESC LIMIT 1",
+                    (key,),
+                )
+            row = await cursor.fetchone()
+        return dict(row) if row else None
+
     async def list_automation_runs(
         self, job_id: str = "", limit: int = 50
     ) -> list[dict[str, Any]]:
@@ -999,4 +1045,211 @@ class Repository:
         """Decode the ``acknowledged`` column of a ``notifications`` row."""
         item = dict(row)
         item["acknowledged"] = bool(item.get("acknowledged", 0))
+        return item
+
+    # ------------------------------------------------------------ project memory
+    async def create_memory_fact(self, fact: Mapping[str, Any]) -> dict[str, Any]:
+        """Insert one proposed project-memory fact."""
+        payload = dict(fact)
+        fact_id = str(payload.get("id") or new_id("mem"))
+        now = utc_now()
+        async with self._session() as conn:
+            await conn.execute(
+                "INSERT INTO project_memory (id, project_id, category, title,"
+                " content, status, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    fact_id,
+                    str(payload.get("project_id") or ""),
+                    str(payload.get("category") or "architecture"),
+                    str(payload.get("title") or ""),
+                    str(payload.get("content") or ""),
+                    str(payload.get("status") or "proposed"),
+                    now,
+                    now,
+                ),
+            )
+            await conn.commit()
+        stored = await self.get_memory_fact(fact_id)
+        return stored or {}
+
+    async def get_memory_fact(self, fact_id: str) -> dict[str, Any] | None:
+        """One memory fact (``None`` when it does not exist)."""
+        async with self._session() as conn:
+            cursor = await conn.execute(
+                "SELECT * FROM project_memory WHERE id = ?", (str(fact_id),)
+            )
+            row = await cursor.fetchone()
+        return dict(row) if row else None
+
+    async def list_memory_facts(
+        self,
+        project_id: str = "",
+        *,
+        status: str = "",
+        category: str = "",
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """The memory facts of a project, sorted by ``(category, id)``.
+
+        The sort order is the contract of the pinned context section: the
+        same set of approved facts always renders the same block, so the
+        KV-cache prefix stays byte-identical.
+        """
+        clauses: list[str] = []
+        values: list[Any] = []
+        if project_id:
+            clauses.append("project_id = ?")
+            values.append(str(project_id))
+        if status:
+            clauses.append("status = ?")
+            values.append(str(status))
+        if category:
+            clauses.append("category = ?")
+            values.append(str(category))
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        values.append(int(limit))
+        async with self._session() as conn:
+            cursor = await conn.execute(
+                f"SELECT * FROM project_memory{where}"
+                " ORDER BY category ASC, id ASC LIMIT ?",
+                values,
+            )
+            rows = await cursor.fetchall()
+        return [dict(row) for row in rows]
+
+    async def update_memory_fact(
+        self, fact_id: str, updates: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        """Patch one memory fact (title / content / category / status)."""
+        payload = dict(updates or {})
+        columns: dict[str, Any] = {}
+        for key in ("project_id", "category", "title", "content", "status"):
+            if payload.get(key) is not None:
+                columns[key] = str(payload[key])
+        if not columns:
+            return await self.get_memory_fact(fact_id)
+        assignments = ", ".join(f"{key} = ?" for key in columns)
+        values = list(columns.values()) + [utc_now(), str(fact_id)]
+        async with self._session() as conn:
+            await conn.execute(
+                f"UPDATE project_memory SET {assignments}, updated_at = ? WHERE id = ?",
+                values,
+            )
+            await conn.commit()
+        return await self.get_memory_fact(fact_id)
+
+    async def delete_memory_fact(self, fact_id: str) -> bool:
+        """Delete one memory fact."""
+        async with self._session() as conn:
+            cursor = await conn.execute(
+                "DELETE FROM project_memory WHERE id = ?", (str(fact_id),)
+            )
+            await conn.commit()
+            return cursor.rowcount > 0
+
+    # ---------------------------------------------------------------- telemetry
+    async def create_telemetry_run(self, row: Mapping[str, Any]) -> dict[str, Any]:
+        """Insert one telemetry row."""
+        payload = dict(row)
+        row_id = str(payload.get("id") or new_id("tel"))
+        async with self._session() as conn:
+            await conn.execute(
+                "INSERT INTO telemetry_runs (id, run_id, profile_id, provider,"
+                " workflow_mode, ttft_ms, tokens_per_sec, prompt_tokens,"
+                " completion_tokens, tool_calls, peak_vram_mb, status, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    row_id,
+                    str(payload.get("run_id") or ""),
+                    str(payload.get("profile_id") or ""),
+                    str(payload.get("provider") or ""),
+                    str(payload.get("workflow_mode") or "single"),
+                    int(payload.get("ttft_ms") or 0),
+                    float(payload.get("tokens_per_sec") or 0.0),
+                    int(payload.get("prompt_tokens") or 0),
+                    int(payload.get("completion_tokens") or 0),
+                    int(payload.get("tool_calls") or 0),
+                    int(payload.get("peak_vram_mb") or 0),
+                    str(payload.get("status") or "completed"),
+                    str(payload.get("created_at") or utc_now()),
+                ),
+            )
+            await conn.commit()
+        async with self._session() as conn:
+            cursor = await conn.execute(
+                "SELECT * FROM telemetry_runs WHERE id = ?", (row_id,)
+            )
+            found = await cursor.fetchone()
+        return dict(found) if found else {}
+
+    async def list_telemetry_runs(self, limit: int = 500) -> list[dict[str, Any]]:
+        """The telemetry rows, newest first."""
+        async with self._session() as conn:
+            cursor = await conn.execute(
+                "SELECT * FROM telemetry_runs ORDER BY created_at DESC LIMIT ?",
+                (int(limit),),
+            )
+            rows = await cursor.fetchall()
+        return [dict(row) for row in rows]
+
+    # ----------------------------------------------------------- agent profiles
+    async def list_agent_profiles(self) -> list[dict[str, Any]]:
+        """Every persisted specialist profile, sorted by id."""
+        async with self._session() as conn:
+            cursor = await conn.execute(
+                "SELECT * FROM agent_profiles ORDER BY id ASC"
+            )
+            rows = await cursor.fetchall()
+        return [self._agent_profile_row_to_dict(row) for row in rows]
+
+    async def get_agent_profile(self, profile_id: str) -> dict[str, Any] | None:
+        """One specialist profile (``None`` when it does not exist)."""
+        async with self._session() as conn:
+            cursor = await conn.execute(
+                "SELECT * FROM agent_profiles WHERE id = ?", (str(profile_id),)
+            )
+            row = await cursor.fetchone()
+        return self._agent_profile_row_to_dict(row) if row else None
+
+    async def upsert_agent_profile(self, profile: Mapping[str, Any]) -> dict[str, Any]:
+        """Insert or update one specialist profile."""
+        payload = dict(profile)
+        profile_id = str(payload.get("id") or "").strip()
+        if not profile_id:
+            raise ValueError("id must not be empty")
+        now = utc_now()
+        async with self._session() as conn:
+            await conn.execute(
+                "INSERT INTO agent_profiles (id, label, profile_id,"
+                " allowed_packs_json, system_role_prompt, enabled, created_at,"
+                " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(id) DO UPDATE SET label = excluded.label,"
+                " profile_id = excluded.profile_id,"
+                " allowed_packs_json = excluded.allowed_packs_json,"
+                " system_role_prompt = excluded.system_role_prompt,"
+                " enabled = excluded.enabled, updated_at = excluded.updated_at",
+                (
+                    profile_id,
+                    str(payload.get("label") or profile_id),
+                    str(payload.get("profile_id") or ""),
+                    json.dumps(list(payload.get("allowed_packs") or []), ensure_ascii=False),
+                    str(payload.get("system_role_prompt") or ""),
+                    1 if payload.get("enabled", True) else 0,
+                    now,
+                    now,
+                ),
+            )
+            await conn.commit()
+        stored = await self.get_agent_profile(profile_id)
+        return stored or {}
+
+    @staticmethod
+    def _agent_profile_row_to_dict(row: Any) -> dict[str, Any]:
+        """Decode the JSON columns of an ``agent_profiles`` row."""
+        item = dict(row)
+        item["allowed_packs"] = json.loads(
+            item.pop("allowed_packs_json", "[]") or "[]"
+        )
+        item["enabled"] = bool(item.get("enabled", 1))
         return item

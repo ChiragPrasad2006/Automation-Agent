@@ -1,0 +1,65 @@
+# Phase 7 — the multi-agent specialist profiles.
+#
+# A specialist is a configured agent persona:
+#   * `profile_id`      — the model profile (config/models.yaml) it runs on
+#   * `allowed_packs`   — the capability packs it may use
+#   * `system_role_prompt` — the role prompt that frames its work
+#
+# The single-GPU rule is respected by the runtime, not by this file: a
+# *local* specialist takes one of the resource scheduler's single local GPU
+# slots (so local specialists always run one after the other), while a
+# *cloud* specialist takes a cloud slot and may run concurrently with the
+# other cloud specialists.
+#
+# The defaults below are cloud for the reading/reviewing roles and local for
+# the writing roles — the local 9B model is the one that touches the
+# workspace, the cloud models do the heavy reading.
+#
+# `allowed_packs` is intersected with the packs a multi-agent run may use.
+# A specialist never gets a pack the user has not granted for the run, and a
+# tool denied by the project policy is never exposed to it.
+
+specialists:
+  - id: researcher
+    label: Researcher
+    profile_id: deepseek_v41_flash_dsh
+    allowed_packs:
+      - core
+      - meta
+    system_role_prompt: >-
+      You are the research specialist. Gather the facts the other specialists
+      need: read the relevant files, locate the symbols, and state what is
+      true today. Report findings only — never edit anything.
+
+  - id: coder
+    label: Coder
+    profile_id: qwen35_9b_q8_86k
+    allowed_packs:
+      - core
+      - git
+      - execution
+    system_role_prompt: >-
+      You are the implementation specialist. Make the smallest change that
+      solves the task, follow the conventions of the codebase, and verify the
+      result. Touch only the files the task requires.
+
+  - id: reviewer
+    label: Reviewer
+    profile_id: gemini_cloud
+    allowed_packs:
+      - core
+      - git
+    system_role_prompt: >-
+      You are the review specialist. Check the work against the task: is it
+      correct, complete, minimal and consistent with the codebase? Report
+      concrete problems, not general advice.
+
+  - id: desktop
+    label: Desktop operator
+    profile_id: qwen35_9b_q8_96k
+    allowed_packs:
+      - core
+      - desktop
+    system_role_prompt: >-
+      You are the desktop specialist. Inspect the running Windows desktop
+      through the desktop tools and report what the screen actually shows.

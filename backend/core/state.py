@@ -106,6 +106,13 @@ class AgentState(BaseModel):
     # When disabled, every registered tool is exposed (the Phase 1/2
     # behaviour) instead of only the enabled capability packs.
     dynamic_discovery_enabled: bool = True
+    # Phase 7 — the workflow mode of the run.  ``single`` is the fast custom
+    # orchestrator loop; ``multi_agent`` runs the LangGraph specialist graph.
+    workflow_mode: str = "single"
+    # Phase 7 — the persisted state of the LangGraph workflow (the plan and
+    # the finished specialist results).  It is a plain JSON dict so the state
+    # keeps round-tripping through SQLite unchanged.
+    workflow_state: dict[str, Any] = Field(default_factory=dict)
     created_at: str = Field(default_factory=utc_now)
     updated_at: str = Field(default_factory=utc_now)
 

@@ -110,6 +110,9 @@ DEFAULT_TOOL_TIERS: dict[str, int] = {
     "automation.pause_job": TIER_EXECUTE,
     "automation.resume_job": TIER_EXECUTE,
     "automation.cancel_job": TIER_EXECUTE,
+    # Phase 7 — project memory (Tier 0 inspect, Tier 1 write — approval-bound)
+    "memory.list_facts": TIER_READ,
+    "memory.propose_fact": TIER_MODIFY,
 }
 
 # Phase 1 tools keep their original behaviour.
@@ -123,10 +126,19 @@ PHASE1_TOOL_TIERS: dict[str, int] = {
 # Tools whose tier can never be lowered below the given floor.
 TIER_FLOORS: dict[str, int] = {
     "system.echo_with_approval": TIER_EXECUTE,
+    # A durable memory fact is never written without the user seeing the
+    # proposal — a project can raise the tier but never lower it to Tier 0.
+    "memory.propose_fact": TIER_MODIFY,
 }
 
 # Tier 3 can never be auto-approved, whatever a project asks for.
 NON_AUTO_APPROVABLE_TIERS: frozenset[int] = frozenset({TIER_SENSITIVE})
+
+# Tools that can never be auto-approved, whatever a project asks for.
+# A durable project fact is written into the agent's own context, so the
+# user has to see every proposal — a project may raise the tier but never
+# put the proposal on the auto-approve list.
+NON_AUTO_APPROVABLE_TOOLS: frozenset[str] = frozenset({"memory.propose_fact"})
 
 #: The prefix of every namespaced MCP tool name (``mcp.<server_id>.<tool>``).
 MCP_TOOL_PREFIX = "mcp."
@@ -218,14 +230,17 @@ class PermissionPolicy:
 
     def requires_approval(self, tool_name: str) -> bool:
         """Tier 0 never needs approval; the rest do unless auto-approved."""
-        if tool_name in self.denied:
+        name = str(tool_name)
+        if name in self.denied:
             return True
-        tier = self.tier_of(tool_name)
+        if name in NON_AUTO_APPROVABLE_TOOLS:
+            return True
+        tier = self.tier_of(name)
         if tier == TIER_READ:
             return False
         if tier in NON_AUTO_APPROVABLE_TIERS:
             return True
-        return tool_name not in self.auto_approve
+        return name not in self.auto_approve
 
     def is_denied(self, tool_name: str) -> bool:
         return tool_name in self.denied
@@ -301,6 +316,8 @@ class PermissionManager:
 
         for name in self.project_overrides.get("auto_approve") or []:
             tool = str(name)
+            if tool in NON_AUTO_APPROVABLE_TOOLS:
+                continue
             if policy.tier_of(tool) in NON_AUTO_APPROVABLE_TIERS:
                 continue
             policy.auto_approve.add(tool)

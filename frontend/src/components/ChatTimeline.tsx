@@ -48,6 +48,7 @@ function ToolCallCard({ card }: { card: ToolCard }): JSX.Element {
 export function ChatTimeline(): JSX.Element {
   const timeline = useAgentStore((s) => s.timeline)
   const streamingText = useAgentStore((s) => s.streamingText)
+  const specialistSteps = useAgentStore((s) => s.specialistSteps)
 
   return (
     <div className="timeline">
@@ -58,6 +59,27 @@ export function ChatTimeline(): JSX.Element {
             Ask a question to start. Phase 1 ships four safe tools: the clock, VRAM status,
             the model list, and an approval-gated echo.
           </p>
+        </div>
+      )}
+
+      {specialistSteps.length > 0 && (
+        <div className="specialist-steps">
+          {specialistSteps.map((step) => (
+            <div
+              key={step.specialist}
+              className={`specialist-step specialist-step-${step.status}`}
+            >
+              <span className="specialist-dot" />
+              <span className="specialist-name">{step.specialist}</span>
+              {step.profileId && (
+                <span className="specialist-profile">{step.profileId}</span>
+              )}
+              <span className="specialist-status">
+                {step.status === 'running' ? 'working' : step.status}
+              </span>
+              {step.isLocal && <span className="specialist-local">local GPU</span>}
+            </div>
+          ))}
         </div>
       )}
 

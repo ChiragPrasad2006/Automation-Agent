@@ -32,6 +32,8 @@ class ProviderDelta(BaseModel):
     text: str = ""
     tool_call: ToolCall | None = None
     finish_reason: str | None = None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
 
 
 class ChatRequest(BaseModel):
