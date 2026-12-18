@@ -161,12 +161,14 @@ cd C:\Users\Kmai1\Documents\GitHub\Automation-Agent\frontend
 npm run dev
 ```
 
-Or build and launch the Tauri desktop `.exe` (requires Rust):
+Or build and launch the standalone Tauri desktop `.exe` (requires Rust; `--features custom-protocol` embeds `frontend/dist` so Vite does not need to run separately):
 
 ```powershell
-cd frontend; npm run build; cd ..\src-tauri; cargo build
-.\target\debug\local-agent-desktop.exe
+cd frontend; npm run build; cd ..\src-tauri; cargo build --release --features custom-protocol
+.\target\release\local-agent-desktop.exe
 ```
+
+*(If you run a plain debug `cargo build` without `--features custom-protocol`, Tauri connects to `http://127.0.0.1:5173`, so start `npm run dev` in `frontend/` first.)*
 
 ---
 
@@ -965,9 +967,9 @@ NVIDIA_NIM_MODEL=minimaxai/minimax-m3.1-flash
 `src-tauri/src/lib.rs` resolves `LOCAL_AGENT_PYTHON`, `.venv`, or `D:\MLops\.venv\Scripts\python.exe`, strips any stray `PYTHONPATH` before spawning the backend, attaches the spawned Python backend to a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), and tears down the entire process tree on `ExitRequested` / `Exit`.
 
 ```powershell
-# Build Tauri desktop shell (produces target/debug/local-agent-desktop.exe)
-cd src-tauri
-cargo build
+# Build standalone Tauri desktop shell (produces target/release/local-agent-desktop.exe)
+cd frontend; npm run build; cd ..\src-tauri
+cargo build --release --features custom-protocol
 cd ..
 
 # Opt-in live MCP and Tauri smoke verification
