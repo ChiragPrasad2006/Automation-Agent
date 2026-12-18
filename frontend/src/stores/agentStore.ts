@@ -82,6 +82,9 @@ interface AgentState {
   switchingProfile: boolean
   streamingText: string
   error: string | null
+  modelError: string | null
+  clearError: () => void
+  clearModelError: () => void
 
   // Phase 2 — workspaces
   projects: Project[]
@@ -183,7 +186,7 @@ interface AgentState {
 
   /* --------------------------------------------------------- Phase 7 */
   refreshAgentProfiles: () => Promise<void>
-  updateAgentProfile: (profile: Partial<AgentProfile> & { id: string }) => Promise<void>
+  updateAgentProfile: (profile: Partial<AgentProfile> & { id: string }) => Promise<boolean>
   refreshMemoryFacts: () => Promise<void>
   createMemoryFact: (
     fact: { title: string; content: string; category?: MemoryCategory },
@@ -375,6 +378,9 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   switchingProfile: false,
   streamingText: '',
   error: null,
+  modelError: null,
+  clearError: () => set({ error: null }),
+  clearModelError: () => set({ modelError: null }),
 
   projects: [],
   activeProjectId: '',
@@ -440,6 +446,11 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         apiClient.listProjects(),
       ])
       const runningProfile = models.profiles.find((p) => p.active)?.id
+      const defaultProfile = models.profiles.find((p) => p.id === models.default_profile)
+      const fallbackCloud = models.profiles.find((p) => !p.is_local && p.configured)?.id
+      const initialProfileId =
+        runningProfile ??
+        (defaultProfile?.configured ? models.default_profile : fallbackCloud ?? models.default_profile)
       const activeProjectId = projects.projects[0]?.id ?? ''
       // Prefer sessions that belong to the active workspace.
       const sessions = await apiClient.listSessions(activeProjectId)
@@ -447,11 +458,12 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         backendOnline: true,
         profiles: models.profiles,
         defaultProfileId: models.default_profile,
-        activeProfileId: runningProfile ?? models.default_profile,
+        activeProfileId: initialProfileId,
         sessions: sessions.sessions,
         projects: projects.projects,
         activeProjectId,
         error: null,
+        modelError: null,
       })
       void health
       await get().refreshVram()
@@ -559,9 +571,10 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   sendMessage: async (text: string) => {
     const trimmed = text.trim()
     if (!trimmed) return
-    const { activeSessionId, activeProfileId, runStatus, workflowMode } = get()
+    const { activeSessionId, activeProfileId, profiles, runStatus, workflowMode } = get()
     if (!activeSessionId) return
     if (runStatus === 'RUNNING' || runStatus === 'WAITING_APPROVAL') return
+    const activeProfile = profiles.find((p) => p.id === activeProfileId)
 
     set((state) => ({
       timeline: [
@@ -570,6 +583,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       ],
       streamingText: '',
       error: null,
+      modelError: activeProfile && !activeProfile.is_local ? null : state.modelError,
       specialistSteps: [],
     }))
 
@@ -635,13 +649,19 @@ export const useAgentStore = create<AgentState>((set, get) => ({
 
   switchProfile: async (profileId: string) => {
     if (get().switchingProfile) return
-    set({ switchingProfile: true, error: null })
+    const target = get().profiles.find((p) => p.id === profileId)
+    set({ switchingProfile: true, error: null, modelError: null })
     try {
       await apiClient.switchModel(profileId)
       const models = await apiClient.listModels()
-      set({ profiles: models.profiles, activeProfileId: profileId, error: null })
+      set({ profiles: models.profiles, activeProfileId: profileId, error: null, modelError: null })
     } catch (err) {
-      set({ error: err instanceof Error ? err.message : String(err) })
+      const msg = err instanceof Error ? err.message : String(err)
+      if (target?.kind === 'llama') {
+        set({ modelError: msg })
+      } else {
+        set({ error: msg })
+      }
     } finally {
       set({ switchingProfile: false })
     }
@@ -1166,6 +1186,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   /* --------------------------------------------------------- Phase 7 */
 
   refreshAgentProfiles: async () => {
+    set({ error: null })
     try {
       const response = await apiClient.listAgentProfiles()
       set({ agentProfiles: response.profiles })
@@ -1175,6 +1196,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   },
 
   updateAgentProfile: async (profile) => {
+    set({ error: null })
     try {
       const updated = await apiClient.updateAgentProfile(profile)
       set((state) => ({
@@ -1182,8 +1204,10 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           item.id === updated.id ? updated : item,
         ),
       }))
+      return true
     } catch (err) {
       set({ error: err instanceof Error ? err.message : String(err) })
+      return false
     }
   },
 

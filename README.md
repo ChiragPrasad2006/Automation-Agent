@@ -139,7 +139,16 @@ npm run dev
 
 Open <http://127.0.0.1:5173>.
 
-### 3.3 Both at once (two PowerShell windows)
+### 3.3 Both at once (PowerShell launcher)
+
+```powershell
+# From the repo root — starts backend (:8000) and frontend (:5173) together; Ctrl+C stops both
+.\scripts\run_dev.ps1
+# Optional: open the browser automatically
+.\scripts\run_dev.ps1 -OpenBrowser
+```
+
+Or run them in two separate PowerShell windows:
 
 ```powershell
 # Window 1
@@ -150,6 +159,13 @@ D:\MLops\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 -
 # Window 2
 cd C:\Users\Kmai1\Documents\GitHub\Automation-Agent\frontend
 npm run dev
+```
+
+Or build and launch the Tauri desktop `.exe` (requires Rust):
+
+```powershell
+cd frontend; npm run build; cd ..\src-tauri; cargo build
+.\target\debug\local-agent-desktop.exe
 ```
 
 ---
@@ -905,9 +921,11 @@ winget install --id BurntSushi.ripgrep.MSVC -e --accept-package-agreements --acc
 D:\MLops\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-### 14.2 Multi-provider `.env` configuration
+### 14.2 Multi-provider `.env` configuration & wire-safe tool names
 
 `config/models.yaml` configures local `llama.cpp` (`q8_0/q8_0` only), local **Ollama**, **Our Free Model** (`Ebony-Vinyl/dsh-our-free-model`), **NVIDIA NIM**, **DSH**, and **Gemini**. API keys are resolved from the DPAPI `WindowsSecretStore` first and `.env` second; cloud providers pass through `privacy.py` secret redaction while local profiles (`llama.cpp`, `ollama_local`) stay local-only.
+
+Provider adapters (`backend/providers/openai_compat.py` and `gemini.py`) reversibly map dotted canonical tool names (`code.find_references`, `mcp.windows_mcp.DisplayInventory`) to gateway-safe `^[a-zA-Z0-9_-]+$` identifiers (`code__find_references`, `mcp__windows_mcp__DisplayInventory`) at the wire boundary while keeping canonical dotted names in `ToolRegistry`, `Orchestrator`, `AgentState`, and SQLite.
 
 ```dotenv
 # Local Ollama (OpenAI-compatible)

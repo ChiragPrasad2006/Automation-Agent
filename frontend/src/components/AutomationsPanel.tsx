@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useAgentStore } from '../stores/agentStore'
+import { ChevronIcon } from './Icons'
 import type {
   AutomationJob,
   AutomationJobCreatePayload,
@@ -222,7 +223,9 @@ function JobRow({
     <div className="auto-job">
       <div className="auto-job-head">
         <button className="auto-job-name" onClick={toggle}>
-          <span className="auto-caret">{expanded ? '▾' : '▸'}</span>
+          <span className="auto-caret">
+            <ChevronIcon size={13} open={expanded} />
+          </span>
           {job.name || job.id}
         </button>
         <StatusBadge status={job.status} />

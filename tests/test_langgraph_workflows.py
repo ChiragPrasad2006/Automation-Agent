@@ -316,14 +316,20 @@ async def test_workflow_resumes_without_repeating_the_finished_specialists(
 
 
 async def test_specialist_profiles_are_loaded_from_the_yaml() -> None:
-    """The shipped config/agents.yaml defines the four specialists."""
+    """The shipped config/agents.yaml defines the four specialists with active profiles."""
     from backend.agents.registry import load_profiles_from_file
+    from backend.config import REPO_ROOT, Settings, load_profiles
 
+    model_profiles = load_profiles(
+        Settings(AGENT_MODELS_CONFIG=REPO_ROOT / "config" / "models.yaml")
+    )
     profiles = load_profiles_from_file()
     ids = {profile.id for profile in profiles}
     assert {"researcher", "coder", "reviewer", "desktop"} <= ids
     for profile in profiles:
         assert profile.profile_id
+        assert profile.profile_id != "deepseek_v41_flash_dsh"
+        assert profile.profile_id in model_profiles
         assert profile.system_role_prompt
         assert isinstance(profile.allowed_packs, list)
 

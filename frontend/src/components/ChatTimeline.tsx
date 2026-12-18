@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { useAgentStore } from '../stores/agentStore'
 import type { ToolCard } from '../types'
+import { ChevronIcon } from './Icons'
 
 function pretty(value: unknown): string {
   if (value === null || value === undefined) return ''
@@ -19,22 +20,24 @@ function ToolCallCard({ card }: { card: ToolCard }): JSX.Element {
   return (
     <div className={`tool-card tool-card-${card.status}`}>
       <button className="tool-card-head" onClick={() => setOpen((value) => !value)}>
-        <span className="tool-caret">{open ? '▾' : '▸'}</span>
+        <span className="tool-caret">
+          <ChevronIcon size={13} open={open} />
+        </span>
         <span className="tool-name">{card.name}</span>
         <span className="tool-status">{card.status}</span>
-        {card.tier >= 2 && <span className="tool-tier">tier {card.tier}</span>}
+        {card.tier >= 2 && <span className="tool-tier">Tier {card.tier}</span>}
       </button>
       {open && (
         <div className="tool-card-body">
           {Object.keys(card.arguments).length > 0 && (
             <div className="tool-section">
-              <div className="tool-section-label">arguments</div>
+              <div className="tool-section-label">Arguments</div>
               <pre>{pretty(card.arguments)}</pre>
             </div>
           )}
           {card.result !== undefined && card.result !== null && (
             <div className="tool-section">
-              <div className="tool-section-label">result</div>
+              <div className="tool-section-label">Result</div>
               <pre>{pretty(card.result)}</pre>
             </div>
           )}
@@ -43,6 +46,13 @@ function ToolCallCard({ card }: { card: ToolCard }): JSX.Element {
       )}
     </div>
   )
+}
+
+function roleLabel(role: string): string {
+  if (role === 'user') return 'You'
+  if (role === 'assistant') return 'Assistant'
+  if (role === 'system') return 'System'
+  return role
 }
 
 export function ChatTimeline(): JSX.Element {
@@ -56,8 +66,8 @@ export function ChatTimeline(): JSX.Element {
         <div className="timeline-empty">
           <h2>Local-first agent</h2>
           <p>
-            Ask a question to start. Phase 1 ships four safe tools: the clock, VRAM status,
-            the model list, and an approval-gated echo.
+            Select a workspace and ask a question or give a task. Supports local llama.cpp
+            and cloud models, codebase tools, web fetch, MCP servers, and approval-gated execution.
           </p>
         </div>
       )}
@@ -75,9 +85,9 @@ export function ChatTimeline(): JSX.Element {
                 <span className="specialist-profile">{step.profileId}</span>
               )}
               <span className="specialist-status">
-                {step.status === 'running' ? 'working' : step.status}
+                {step.status === 'running' ? 'Working' : step.status}
               </span>
-              {step.isLocal && <span className="specialist-local">local GPU</span>}
+              {step.isLocal && <span className="specialist-local">Local GPU</span>}
             </div>
           ))}
         </div>
@@ -86,7 +96,7 @@ export function ChatTimeline(): JSX.Element {
       {timeline.map((entry) => (
         <div key={entry.id} className={`entry entry-${entry.role}`}>
           {entry.role !== 'tool' && (
-            <div className="entry-role">{entry.role === 'user' ? 'You' : entry.role}</div>
+            <div className="entry-role">{roleLabel(entry.role)}</div>
           )}
           {entry.content && <div className="entry-content">{entry.content}</div>}
           {entry.toolCards.map((card) => (
@@ -97,7 +107,7 @@ export function ChatTimeline(): JSX.Element {
 
       {streamingText && (
         <div className="entry entry-assistant streaming">
-          <div className="entry-role">assistant</div>
+          <div className="entry-role">Assistant</div>
           <div className="entry-content">
             {streamingText}
             <span className="cursor" />

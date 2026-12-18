@@ -90,7 +90,7 @@ export function SkillsPanel(): JSX.Element {
   return (
     <section className="skills-panel">
       <div className="skills-panel-head">
-        <h2>Skills & capability packs</h2>
+        <h2>Skills &amp; capability packs</h2>
         <button className="btn btn-small" onClick={() => void refreshDiscovery()}>
           Refresh
         </button>

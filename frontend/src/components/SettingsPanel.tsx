@@ -226,15 +226,18 @@ function MemoryTab(): JSX.Element {
 
 function AgentProfileCard({
   profile,
+  modelProfiles,
   onSave,
 }: {
   profile: AgentProfile
-  onSave: (patch: Partial<AgentProfile> & { id: string }) => Promise<void>
+  modelProfiles: Array<{ id: string; label: string; is_local: boolean; configured: boolean }>
+  onSave: (patch: Partial<AgentProfile> & { id: string }) => Promise<boolean>
 }): JSX.Element {
   const [profileId, setProfileId] = useState(profile.profile_id)
   const [packsText, setPacksText] = useState(profile.allowed_packs.join(', '))
   const [rolePrompt, setRolePrompt] = useState(profile.system_role_prompt)
   const [saving, setSaving] = useState(false)
+  const [saved, setSaved] = useState(false)
 
   useEffect(() => {
     setProfileId(profile.profile_id)
@@ -247,10 +250,13 @@ function AgentProfileCard({
     packsText !== profile.allowed_packs.join(', ') ||
     rolePrompt !== profile.system_role_prompt
 
+  const hasKnownProfile = modelProfiles.some((item) => item.id === profileId)
+
   const save = async (): Promise<void> => {
     setSaving(true)
+    setSaved(false)
     try {
-      await onSave({
+      const ok = await onSave({
         id: profile.id,
         profile_id: profileId.trim(),
         allowed_packs: packsText
@@ -259,9 +265,19 @@ function AgentProfileCard({
           .filter(Boolean),
         system_role_prompt: rolePrompt,
       })
+      if (ok) {
+        setSaved(true)
+        window.setTimeout(() => setSaved(false), 2000)
+      }
     } finally {
       setSaving(false)
     }
+  }
+
+  const reset = (): void => {
+    setProfileId(profile.profile_id)
+    setPacksText(profile.allowed_packs.join(', '))
+    setRolePrompt(profile.system_role_prompt)
   }
 
   return (
@@ -269,27 +285,50 @@ function AgentProfileCard({
       <div className="settings-item-head">
         <span className="settings-item-title">{profile.label || profile.id}</span>
         <span className="settings-item-meta">{profile.id}</span>
-        {dirty && (
-          <button className="btn btn-small" disabled={saving} onClick={() => void save()}>
-            {saving ? 'Saving…' : 'Save'}
-          </button>
-        )}
+        <div className="settings-item-head-actions">
+          {saved && !dirty && <span className="settings-saved">Saved</span>}
+          {dirty && (
+            <>
+              <button className="btn btn-small btn-reject" disabled={saving} onClick={reset}>
+                Reset
+              </button>
+              <button className="btn btn-small" disabled={saving} onClick={() => void save()}>
+                {saving ? 'Saving…' : 'Save'}
+              </button>
+            </>
+          )}
+        </div>
       </div>
       <div className="settings-form-row">
         <label className="settings-field">
-          <span>Model</span>
-          <input
-            className="settings-input"
+          <span>Model profile</span>
+          <select
+            className="settings-select"
             value={profileId}
-            onChange={(event) => setProfileId(event.target.value)}
-          />
+            onChange={(event) => {
+              setSaved(false)
+              setProfileId(event.target.value)
+            }}
+          >
+            {!hasKnownProfile && profileId && (
+              <option value={profileId}>{profileId} (unconfigured)</option>
+            )}
+            {modelProfiles.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.label} ({item.is_local ? 'local' : 'cloud'})
+              </option>
+            ))}
+          </select>
         </label>
         <label className="settings-field">
-          <span>Packs</span>
+          <span>Allowed packs</span>
           <input
             className="settings-input"
             value={packsText}
-            onChange={(event) => setPacksText(event.target.value)}
+            onChange={(event) => {
+              setSaved(false)
+              setPacksText(event.target.value)
+            }}
           />
         </label>
       </div>
@@ -299,7 +338,10 @@ function AgentProfileCard({
           className="settings-textarea"
           rows={3}
           value={rolePrompt}
-          onChange={(event) => setRolePrompt(event.target.value)}
+          onChange={(event) => {
+            setSaved(false)
+            setRolePrompt(event.target.value)
+          }}
         />
       </label>
     </div>
@@ -308,6 +350,7 @@ function AgentProfileCard({
 
 function AgentsTab(): JSX.Element {
   const profiles = useAgentStore((s) => s.agentProfiles)
+  const modelProfiles = useAgentStore((s) => s.profiles)
   const updateProfile = useAgentStore((s) => s.updateAgentProfile)
   const refresh = useAgentStore((s) => s.refreshAgentProfiles)
 
@@ -319,14 +362,18 @@ function AgentsTab(): JSX.Element {
     <div className="settings-section">
       <h3>Specialist profiles</h3>
       <p className="settings-hint">
-        The specialists of the multi-agent workflow. A local specialist takes one of the
-        single local GPU slots and runs one at a time; a cloud specialist takes a cloud
-        slot and may run concurrently.
+        Specialists in the multi-agent workflow. A local specialist uses the single local GPU
+        slot; a cloud specialist runs on a cloud slot concurrently.
       </p>
       <div className="settings-list">
         {profiles.length === 0 && <div className="settings-empty">No specialist profiles</div>}
         {profiles.map((profile) => (
-          <AgentProfileCard key={profile.id} profile={profile} onSave={updateProfile} />
+          <AgentProfileCard
+            key={profile.id}
+            profile={profile}
+            modelProfiles={modelProfiles}
+            onSave={updateProfile}
+          />
         ))}
       </div>
     </div>
@@ -477,6 +524,16 @@ function TelemetryTab(): JSX.Element {
   )
 }
 
+const SETTINGS_TABS: Array<{
+  id: 'memory' | 'agents' | 'secrets' | 'telemetry'
+  label: string
+}> = [
+  { id: 'memory', label: 'Memory' },
+  { id: 'agents', label: 'Agents' },
+  { id: 'secrets', label: 'Secrets' },
+  { id: 'telemetry', label: 'Telemetry' },
+]
+
 /** The tabbed settings panel (Phase 7). */
 export function SettingsPanel(): JSX.Element {
   const tab = useAgentStore((s) => s.settingsTab)
@@ -484,14 +541,16 @@ export function SettingsPanel(): JSX.Element {
 
   return (
     <div className="settings-panel">
-      <div className="settings-tabs">
-        {(['memory', 'agents', 'secrets', 'telemetry'] as const).map((item) => (
+      <div className="settings-tabs" role="tablist">
+        {SETTINGS_TABS.map((item) => (
           <button
-            key={item}
-            className={`settings-tab ${tab === item ? 'settings-tab-active' : ''}`}
-            onClick={() => setTab(item)}
+            key={item.id}
+            role="tab"
+            aria-selected={tab === item.id}
+            className={`settings-tab ${tab === item.id ? 'settings-tab-active' : ''}`}
+            onClick={() => setTab(item.id)}
           >
-            {item}
+            {item.label}
           </button>
         ))}
       </div>

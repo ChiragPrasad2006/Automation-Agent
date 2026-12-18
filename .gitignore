@@ -254,5 +254,6 @@ graphify-out/
 .agent_worktrees/
 benchmarks/workdirs/
 src-tauri/target/
+NVIDIA Corporation/
 .DS_Store
 Thumbs.db

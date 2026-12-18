@@ -625,6 +625,9 @@ class Orchestrator:
         from backend.agents.registry import get_registry
 
         registry = get_registry()
+        persisted_overrides = await self.repository.list_agent_profiles()
+        if persisted_overrides:
+            registry.set_overrides(persisted_overrides)
         workflow = AgentWorkflow(self, registry, emit=self.emit)
         try:
             result = await workflow.run(state)

@@ -11,7 +11,14 @@ import logging
 from typing import Any, AsyncIterator
 
 from backend.core.state import ChatMessage, ToolCall, new_id
-from backend.providers.base import ChatRequest, DeltaType, ModelProvider, ProviderDelta, ToolSchema
+from backend.providers.base import (
+    ChatRequest,
+    DeltaType,
+    ModelProvider,
+    ProviderDelta,
+    ToolNameMap,
+    ToolSchema,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +56,10 @@ class GeminiProvider(ModelProvider):
         return {"result": parsed}
 
     @classmethod
-    def _to_contents(cls, messages: list[ChatMessage]) -> list[dict[str, Any]]:
+    def _to_contents(
+        cls, messages: list[ChatMessage], mapper: ToolNameMap | None = None
+    ) -> list[dict[str, Any]]:
+        name_map = mapper or ToolNameMap.from_messages(messages)
         contents: list[dict[str, Any]] = []
         for message in messages:
             if message.role == "system":
@@ -57,7 +67,7 @@ class GeminiProvider(ModelProvider):
             if message.role == "tool":
                 part = {
                     "functionResponse": {
-                        "name": message.name or "tool",
+                        "name": name_map.to_wire(message.name or "tool"),
                         "response": cls._parse_tool_response(message.content),
                     }
                 }
@@ -80,7 +90,12 @@ class GeminiProvider(ModelProvider):
             if message.tool_calls:
                 for call in message.tool_calls:
                     parts.append(
-                        {"functionCall": {"name": call.name, "args": call.arguments}}
+                        {
+                            "functionCall": {
+                                "name": name_map.to_wire(call.name),
+                                "args": call.arguments,
+                            }
+                        }
                     )
             if not parts:
                 continue
@@ -88,13 +103,16 @@ class GeminiProvider(ModelProvider):
         return contents
 
     @staticmethod
-    def _to_tools(tools: list[ToolSchema]) -> list[dict[str, Any]]:
+    def _to_tools(
+        tools: list[ToolSchema], mapper: ToolNameMap | None = None
+    ) -> list[dict[str, Any]]:
+        name_map = mapper or ToolNameMap(tool.name for tool in tools)
         declarations = []
         for tool in tools:
             parameters = tool.parameters or {"type": "object", "properties": {}}
             declarations.append(
                 {
-                    "name": tool.name,
+                    "name": name_map.to_wire(tool.name),
                     "description": tool.description,
                     "parameters": parameters,
                 }
@@ -107,6 +125,7 @@ class GeminiProvider(ModelProvider):
         from google.genai import types
 
         client = self._get_client()
+        name_map = ToolNameMap.from_request(request)
         system_parts = [m.content for m in request.messages if m.role == "system" and m.content]
         config_kwargs: dict[str, Any] = {
             "temperature": request.temperature,
@@ -115,10 +134,10 @@ class GeminiProvider(ModelProvider):
         if system_parts:
             config_kwargs["system_instruction"] = "\n\n".join(system_parts)
         if request.tools:
-            config_kwargs["tools"] = self._to_tools(request.tools)
+            config_kwargs["tools"] = self._to_tools(request.tools, mapper=name_map)
 
         config = types.GenerateContentConfig(**config_kwargs)
-        contents = self._to_contents(request.messages)
+        contents = self._to_contents(request.messages, mapper=name_map)
 
         stream = await client.aio.models.generate_content_stream(
             model=request.model or self.model, contents=contents, config=config
@@ -144,7 +163,7 @@ class GeminiProvider(ModelProvider):
                     type=DeltaType.TOOL_CALL,
                     tool_call=ToolCall(
                         id=getattr(call, "id", "") or new_id("call"),
-                        name=getattr(call, "name", "") or "",
+                        name=name_map.to_canonical(getattr(call, "name", "") or ""),
                         arguments=arguments,
                     ),
                 )

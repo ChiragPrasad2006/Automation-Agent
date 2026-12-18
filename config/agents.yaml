@@ -22,7 +22,7 @@
 specialists:
   - id: researcher
     label: Researcher
-    profile_id: deepseek_v41_flash_dsh
+    profile_id: nvidia_minimax_m31_flash
     allowed_packs:
       - core
       - meta
@@ -45,7 +45,7 @@ specialists:
 
   - id: reviewer
     label: Reviewer
-    profile_id: gemini_cloud
+    profile_id: ofm_tencent_hy4_flash
     allowed_packs:
       - core
       - git

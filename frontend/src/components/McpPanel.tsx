@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useAgentStore } from '../stores/agentStore'
+import { ChevronIcon } from './Icons'
 import type {
   McpServer,
   McpServerCreatePayload,
@@ -110,7 +111,9 @@ function ServerRow({
           onClick={toggle}
           title={expanded ? 'Hide the tools' : 'Show the tools'}
         >
-          <span className="mcp-caret">{expanded ? '▾' : '▸'}</span>
+          <span className="mcp-caret">
+            <ChevronIcon size={13} open={expanded} />
+          </span>
           {server.name || server.server_id}
         </button>
         <StatusBadge status={server.status} />

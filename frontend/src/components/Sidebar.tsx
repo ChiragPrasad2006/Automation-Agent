@@ -1,5 +1,17 @@
 import { useState } from 'react'
 import { useAgentStore } from '../stores/agentStore'
+import {
+  AutomationsIcon,
+  BrandMark,
+  ChatIcon,
+  CloseIcon,
+  McpIcon,
+  ModelsIcon,
+  PlusIcon,
+  RefreshIcon,
+  SettingsIcon,
+  SkillsIcon,
+} from './Icons'
 
 function WorkspaceList(): JSX.Element {
   const projects = useAgentStore((s) => s.projects)
@@ -42,16 +54,18 @@ function WorkspaceList(): JSX.Element {
             <button
               className="workspace-action"
               title="Rescan project"
+              aria-label={`Rescan ${project.name}`}
               onClick={() => void rescanProject(project.id)}
             >
-              ↻
+              <RefreshIcon size={13} />
             </button>
             <button
               className="workspace-action workspace-action-danger"
               title="Remove workspace"
+              aria-label={`Remove ${project.name}`}
               onClick={() => void removeProject(project.id)}
             >
-              ×
+              <CloseIcon size={13} />
             </button>
           </div>
         </div>
@@ -61,7 +75,7 @@ function WorkspaceList(): JSX.Element {
         <div className="workspace-add">
           <input
             className="workspace-input"
-            placeholder="C:\\path\\to\\project"
+            placeholder="C:\path\to\project"
             value={rootPath}
             autoFocus
             onChange={(event) => setRootPath(event.target.value)}
@@ -81,7 +95,8 @@ function WorkspaceList(): JSX.Element {
         </div>
       ) : (
         <button className="workspace-add-button" onClick={() => setAdding(true)}>
-          + Add workspace
+          <PlusIcon size={13} />
+          <span>Add workspace</span>
         </button>
       )}
     </div>
@@ -101,45 +116,62 @@ export function Sidebar(): JSX.Element {
   return (
     <aside className="sidebar">
       <div className="sidebar-brand">
-        <span className="brand-mark">◈</span>
+        <span className="brand-mark">
+          <BrandMark />
+        </span>
         <span className="brand-text">Local Agent</span>
-        <span className="brand-phase">Phase 7</span>
       </div>
 
       <button className="new-chat" onClick={() => void newSession()}>
-        + New chat
+        <PlusIcon size={14} />
+        <span>New chat</span>
       </button>
 
-      <nav className="sidebar-nav">
+      <nav className="sidebar-nav" aria-label="Primary navigation">
         <button
           className={`nav-item ${view === 'chat' ? 'nav-item-active' : ''}`}
           onClick={() => setView('chat')}
         >
-          Chat
+          <span className="nav-item-inner">
+            <span className="nav-icon"><ChatIcon /></span>
+            <span>Chat</span>
+          </span>
         </button>
         <button
           className={`nav-item ${view === 'models' ? 'nav-item-active' : ''}`}
           onClick={() => setView('models')}
         >
-          Models
+          <span className="nav-item-inner">
+            <span className="nav-icon"><ModelsIcon /></span>
+            <span>Models</span>
+          </span>
         </button>
         <button
           className={`nav-item ${view === 'skills' ? 'nav-item-active' : ''}`}
           onClick={() => setView('skills')}
         >
-          Skills
+          <span className="nav-item-inner">
+            <span className="nav-icon"><SkillsIcon /></span>
+            <span>Skills</span>
+          </span>
         </button>
         <button
           className={`nav-item ${view === 'mcp' ? 'nav-item-active' : ''}`}
           onClick={() => setView('mcp')}
         >
-          MCP Servers
+          <span className="nav-item-inner">
+            <span className="nav-icon"><McpIcon /></span>
+            <span>MCP servers</span>
+          </span>
         </button>
         <button
           className={`nav-item ${view === 'automations' ? 'nav-item-active' : ''}`}
           onClick={() => setView('automations')}
         >
-          Automations
+          <span className="nav-item-inner">
+            <span className="nav-icon"><AutomationsIcon /></span>
+            <span>Automations</span>
+          </span>
           {unreadNotifications > 0 && (
             <span className="nav-badge" title={`${unreadNotifications} unread notifications`}>
               {unreadNotifications}
@@ -150,7 +182,10 @@ export function Sidebar(): JSX.Element {
           className={`nav-item ${view === 'settings' ? 'nav-item-active' : ''}`}
           onClick={() => setView('settings')}
         >
-          Settings
+          <span className="nav-item-inner">
+            <span className="nav-icon"><SettingsIcon /></span>
+            <span>Settings</span>
+          </span>
         </button>
       </nav>
 
@@ -170,9 +205,10 @@ export function Sidebar(): JSX.Element {
             <button
               className="session-delete"
               title="Delete session"
+              aria-label={`Delete session ${session.title || 'Untitled'}`}
               onClick={() => void deleteSession(session.id)}
             >
-              ×
+              <CloseIcon size={13} />
             </button>
           </div>
         ))}

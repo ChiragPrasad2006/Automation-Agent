@@ -13,7 +13,14 @@ from typing import Any, AsyncIterator
 import httpx
 
 from backend.core.state import ChatMessage, ToolCall, new_id
-from backend.providers.base import ChatRequest, DeltaType, ModelProvider, ProviderDelta, ToolSchema
+from backend.providers.base import (
+    ChatRequest,
+    DeltaType,
+    ModelProvider,
+    ProviderDelta,
+    ToolNameMap,
+    ToolSchema,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -54,12 +61,19 @@ class OpenAICompatProvider(ModelProvider):
         return headers
 
     @staticmethod
-    def _message_payload(messages: list[ChatMessage]) -> list[dict[str, Any]]:
+    def _message_payload(
+        messages: list[ChatMessage], mapper: ToolNameMap | None = None
+    ) -> list[dict[str, Any]]:
+        name_map = mapper or ToolNameMap.from_messages(messages)
         payload: list[dict[str, Any]] = []
         for message in messages:
             item: dict[str, Any] = {"role": message.role, "content": message.content}
             if message.name:
-                item["name"] = message.name
+                item["name"] = (
+                    name_map.to_wire(message.name)
+                    if message.role == "tool"
+                    else message.name
+                )
             if message.tool_call_id:
                 item["tool_call_id"] = message.tool_call_id
             if message.tool_calls:
@@ -68,7 +82,7 @@ class OpenAICompatProvider(ModelProvider):
                         "id": call.id or f"call_{index}",
                         "type": "function",
                         "function": {
-                            "name": call.name,
+                            "name": name_map.to_wire(call.name),
                             "arguments": json.dumps(call.arguments, ensure_ascii=False),
                         },
                     }
@@ -78,12 +92,15 @@ class OpenAICompatProvider(ModelProvider):
         return payload
 
     @staticmethod
-    def _tool_payload(tools: list[ToolSchema]) -> list[dict[str, Any]]:
+    def _tool_payload(
+        tools: list[ToolSchema], mapper: ToolNameMap | None = None
+    ) -> list[dict[str, Any]]:
+        name_map = mapper or ToolNameMap(tool.name for tool in tools)
         return [
             {
                 "type": "function",
                 "function": {
-                    "name": tool.name,
+                    "name": name_map.to_wire(tool.name),
                     "description": tool.description,
                     "parameters": tool.parameters,
                 },
@@ -92,15 +109,16 @@ class OpenAICompatProvider(ModelProvider):
         ]
 
     async def stream_chat(self, request: ChatRequest) -> AsyncIterator[ProviderDelta]:
+        name_map = ToolNameMap.from_request(request)
         body: dict[str, Any] = {
             "model": request.model or self.model,
-            "messages": self._message_payload(request.messages),
+            "messages": self._message_payload(request.messages, mapper=name_map),
             "stream": True,
             "temperature": request.temperature,
             "max_tokens": request.max_tokens,
         }
         if request.tools:
-            body["tools"] = self._tool_payload(request.tools)
+            body["tools"] = self._tool_payload(request.tools, mapper=name_map)
 
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             async with client.stream(
@@ -166,7 +184,7 @@ class OpenAICompatProvider(ModelProvider):
                         type=DeltaType.TOOL_CALL,
                         tool_call=ToolCall(
                             id=entry.get("id") or new_id("call"),
-                            name=entry.get("name") or "",
+                            name=name_map.to_canonical(entry.get("name") or ""),
                             arguments=arguments,
                         ),
                     )

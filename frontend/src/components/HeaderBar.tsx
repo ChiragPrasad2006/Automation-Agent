@@ -39,7 +39,7 @@ function CheckpointPill(): JSX.Element | null {
   return (
     <div className="checkpoint-pill" title={`Checkpoint ${latest.commit_sha.slice(0, 8)}`}>
       <span className="checkpoint-dot" />
-      <span className="checkpoint-text">checkpoint</span>
+      <span className="checkpoint-text">Checkpoint</span>
       <button className="checkpoint-rollback" onClick={() => setConfirming(true)}>
         Rollback
       </button>
@@ -80,7 +80,7 @@ export function HeaderBar(): JSX.Element {
       : 'desktop-pill'
 
   const active = profiles.find((p) => p.id === activeProfileId)
-  const providerBadge = active?.is_local ? 'LOCAL' : 'CLOUD'
+  const providerBadge = active?.is_local ? 'Local' : 'Cloud'
   const usedPercent =
     vram && vram.total_mb > 0 ? Math.round((vram.used_mb / vram.total_mb) * 100) : 0
 
@@ -96,10 +96,10 @@ export function HeaderBar(): JSX.Element {
       <div className="header-left">
         <span className={`status-dot ${backendOnline ? 'status-dot-on' : 'status-dot-off'}`} />
         <span className="status-text">
-          {backendOnline ? 'backend online' : 'backend offline'}
+          {backendOnline ? 'Online' : 'Offline'}
           {wsStatus !== 'open' ? ` · ws ${wsStatus}` : ''}
         </span>
-        {runStatus !== 'IDLE' && <span className="run-pill">{runStatus}</span>}
+        {runStatus !== 'IDLE' && <span className="run-pill">{runStatus.toLowerCase()}</span>}
         {project && (
           <span className="project-badge" title={project.root}>
             <span className="project-name">{project.name}</span>

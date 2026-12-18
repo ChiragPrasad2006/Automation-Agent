@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import json
+import re
 import socket
 import sys
 from pathlib import Path
-from typing import AsyncIterator
+from types import SimpleNamespace
+from typing import Any, AsyncIterator
 
+import httpx
 import pytest
 
 from backend.config import ModelProfile, ProfileKind
 from backend.core.state import ChatMessage, ToolCall
-from backend.providers.base import ChatRequest, DeltaType, ModelProvider, ProviderDelta
+from backend.providers.base import ChatRequest, DeltaType, ModelProvider, ProviderDelta, ToolSchema
 from backend.providers.gateway import CircuitBreaker, ModelGateway, ProviderRouter
 from backend.providers.gemini import GeminiProvider
 from backend.providers.llama_manager import IS_WINDOWS, LlamaServerManager
+from backend.providers.openai_compat import OpenAICompatProvider
 from backend.providers.privacy import SecretRedactor
 
 
@@ -212,14 +217,190 @@ def test_gemini_to_contents_encodes_tool_responses_as_function_response() -> Non
     assert len(contents) == 3
     assert contents[1]["role"] == "model"
     assert [p["functionCall"]["name"] for p in contents[1]["parts"]] == [
-        "system.get_time",
-        "models.list_profiles",
+        "system__get_time",
+        "models__list_profiles",
     ]
     assert contents[2]["role"] == "user"
     assert [p["functionResponse"]["name"] for p in contents[2]["parts"]] == [
-        "system.get_time",
-        "models.list_profiles",
+        "system__get_time",
+        "models__list_profiles",
     ]
+
+
+_WIRE_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+
+
+async def test_openai_compat_maps_dotted_tool_names_reversibly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_bodies: list[dict[str, Any]] = []
+
+    class _FakeStreamResponse:
+        status_code = 200
+
+        async def __aenter__(self) -> "_FakeStreamResponse":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def aiter_lines(self) -> AsyncIterator[str]:
+            chunks = [
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_a",
+                                        "function": {
+                                            "name": "code__find_references",
+                                            "arguments": '{"symbol":"run"}',
+                                        },
+                                    },
+                                    {
+                                        "index": 1,
+                                        "id": "call_b",
+                                        "function": {
+                                            "name": "mcp__windows_mcp__DisplayInventory",
+                                            "arguments": "{}",
+                                        },
+                                    },
+                                ]
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ]
+                }
+            ]
+            for chunk in chunks:
+                yield f"data: {json.dumps(chunk)}"
+            yield "data: [DONE]"
+
+    class _FakeAsyncClient:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        async def __aenter__(self) -> "_FakeAsyncClient":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        def stream(self, method: str, url: str, *, json: dict[str, Any], headers: dict[str, str]):
+            captured_bodies.append(json)
+            return _FakeStreamResponse()
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+
+    provider = OpenAICompatProvider(base_url="https://integrate.api.nvidia.com/v1", api_key="nvapi-123")
+    request = ChatRequest(
+        model="minimaxai/minimax-m3.1-flash",
+        tools=[
+            ToolSchema(name="code.find_references", description="Find refs"),
+            ToolSchema(name="mcp.windows_mcp.DisplayInventory", description="Display inventory"),
+            ToolSchema(name="mcp.custom:v1/op", description="Special chars"),
+        ],
+        messages=[
+            ChatMessage(role="user", content="find references"),
+            ChatMessage(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="prev_1", name="code.find_references", arguments={"symbol": "x"})],
+            ),
+            ChatMessage(
+                role="tool",
+                name="code.find_references",
+                tool_call_id="prev_1",
+                content='{"hits": []}',
+            ),
+        ],
+    )
+
+    deltas = [delta async for delta in provider.stream_chat(request)]
+    tool_deltas = [d.tool_call for d in deltas if d.type is DeltaType.TOOL_CALL and d.tool_call]
+    assert [tc.name for tc in tool_deltas] == [
+        "code.find_references",
+        "mcp.windows_mcp.DisplayInventory",
+    ]
+
+    sent = captured_bodies[0]
+    sent_tool_names = [t["function"]["name"] for t in sent["tools"]]
+    assert sent_tool_names[:2] == [
+        "code__find_references",
+        "mcp__windows_mcp__DisplayInventory",
+    ]
+    assert all(_WIRE_NAME_RE.match(name) for name in sent_tool_names)
+    assert sent["messages"][1]["tool_calls"][0]["function"]["name"] == "code__find_references"
+    assert sent["messages"][2]["name"] == "code__find_references"
+
+
+async def test_gemini_maps_dotted_tool_names_reversibly() -> None:
+    captured: dict[str, Any] = {}
+
+    class _FakeAioModels:
+        async def generate_content_stream(self, *, model: str, contents: Any, config: Any):
+            captured["contents"] = contents
+            captured["config"] = config
+
+            async def _gen():
+                yield SimpleNamespace(
+                    text="",
+                    usage_metadata=None,
+                    function_calls=[
+                        SimpleNamespace(
+                            id="g_1",
+                            name="code__find_references",
+                            args={"symbol": "x"},
+                        ),
+                        SimpleNamespace(
+                            id="g_2",
+                            name="mcp__windows_mcp__DisplayInventory",
+                            args={},
+                        ),
+                    ],
+                )
+
+            return _gen()
+
+    provider = GeminiProvider(api_key="test-key")
+    provider._client = SimpleNamespace(aio=SimpleNamespace(models=_FakeAioModels()))
+
+    request = ChatRequest(
+        tools=[
+            ToolSchema(name="code.find_references", description="Find refs"),
+            ToolSchema(name="mcp.windows_mcp.DisplayInventory", description="Display inventory"),
+        ],
+        messages=[
+            ChatMessage(role="user", content="inspect"),
+            ChatMessage(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="g_0", name="code.find_references", arguments={})],
+            ),
+            ChatMessage(
+                role="tool",
+                name="code.find_references",
+                tool_call_id="g_0",
+                content='{"ok": true}',
+            ),
+        ],
+    )
+
+    deltas = [delta async for delta in provider.stream_chat(request)]
+    tool_deltas = [d.tool_call for d in deltas if d.type is DeltaType.TOOL_CALL and d.tool_call]
+    assert [tc.name for tc in tool_deltas] == [
+        "code.find_references",
+        "mcp.windows_mcp.DisplayInventory",
+    ]
+    declared_names = [
+        decl.name for decl in captured["config"].tools[0].function_declarations
+    ]
+    assert declared_names == ["code__find_references", "mcp__windows_mcp__DisplayInventory"]
+    assert all(_WIRE_NAME_RE.match(name) for name in declared_names)
+    assert captured["contents"][1]["parts"][0]["functionCall"]["name"] == "code__find_references"
+    assert captured["contents"][2]["parts"][0]["functionResponse"]["name"] == "code__find_references"
 
 
 def test_llama_manager_build_command_syncs_host_and_port(tmp_path: Path) -> None:
