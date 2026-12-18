@@ -129,3 +129,20 @@ export function AlertIcon(props: IconProps): JSX.Element {
     </IconBase>
   )
 }
+
+export function ArrowRightIcon(props: IconProps): JSX.Element {
+  return (
+    <IconBase strokeWidth={1.85} {...props}>
+      <path d="M3.5 8h9" />
+      <path d="m8.75 4.25 3.75 3.75-3.75 3.75" />
+    </IconBase>
+  )
+}
+
+export function StopSquareIcon(props: IconProps): JSX.Element {
+  return (
+    <IconBase {...props}>
+      <rect x="5" y="5" width="6" height="6" rx="1.2" fill="currentColor" stroke="none" />
+    </IconBase>
+  )
+}

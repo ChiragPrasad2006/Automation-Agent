@@ -4,7 +4,7 @@ import { AutomationsPanel } from './components/AutomationsPanel'
 import { ChatTimeline } from './components/ChatTimeline'
 import { ContextPreviewModal } from './components/ContextPreviewModal'
 import { HeaderBar } from './components/HeaderBar'
-import { AlertIcon, CloseIcon } from './components/Icons'
+import { AlertIcon, ArrowRightIcon, CloseIcon, StopSquareIcon } from './components/Icons'
 import { McpPanel } from './components/McpPanel'
 import { ModelPanel } from './components/ModelPanel'
 import { SettingsPanel } from './components/SettingsPanel'
@@ -59,48 +59,68 @@ export default function App(): JSX.Element {
                 <ChatTimeline />
                 <ApprovalCard />
                 <div className="composer">
-                  <textarea
-                    className="composer-input"
-                    placeholder="Message the agent"
-                    value={draft}
-                    onChange={(event) => setDraft(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter' && !event.shiftKey) {
-                        event.preventDefault()
-                        void submit()
-                      }
-                    }}
-                  />
-                  <div className="composer-actions">
-                    <div className="workflow-toggle" title="Execution mode">
-                      <button
-                        className={`workflow-toggle-option ${workflowMode === 'single' ? 'workflow-toggle-active' : ''}`}
-                        onClick={() => setWorkflowMode('single')}
-                      >
-                        Single agent
-                      </button>
-                      <button
-                        className={`workflow-toggle-option ${workflowMode === 'multi_agent' ? 'workflow-toggle-active' : ''}`}
-                        onClick={() => setWorkflowMode('multi_agent')}
-                      >
-                        Multi-agent
-                      </button>
+                  <div className={`composer-box ${runBusy ? 'composer-box-working' : ''}`}>
+                    <textarea
+                      className="composer-input"
+                      placeholder="Message the agent"
+                      value={draft}
+                      onChange={(event) => setDraft(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter' && !event.shiftKey) {
+                          event.preventDefault()
+                          void submit()
+                        }
+                      }}
+                    />
+                    <div className="composer-actions">
+                      <div className="workflow-toggle" title="Execution mode">
+                        <button
+                          className={`workflow-toggle-option ${workflowMode === 'single' ? 'workflow-toggle-active' : ''}`}
+                          onClick={() => setWorkflowMode('single')}
+                        >
+                          Single agent
+                        </button>
+                        <button
+                          className={`workflow-toggle-option ${workflowMode === 'multi_agent' ? 'workflow-toggle-active' : ''}`}
+                          onClick={() => setWorkflowMode('multi_agent')}
+                        >
+                          Multi-agent
+                        </button>
+                      </div>
+                      <span className="composer-hints" aria-hidden="true">
+                        <kbd>Enter</kbd> send · <kbd>Shift</kbd>+<kbd>Enter</kbd> newline
+                      </span>
+                      {runBusy ? (
+                        <button
+                          type="button"
+                          className="composer-circle-btn composer-circle-stop"
+                          onClick={() => void cancelRun()}
+                          aria-label="Stop generation"
+                          title="Stop generation"
+                        >
+                          <svg
+                            className="composer-spinner-ring"
+                            viewBox="0 0 36 36"
+                            aria-hidden="true"
+                          >
+                            <circle className="composer-ring-track" cx="18" cy="18" r="16" />
+                            <circle className="composer-ring-arc" cx="18" cy="18" r="16" />
+                          </svg>
+                          <StopSquareIcon size={15} />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="composer-circle-btn composer-circle-send"
+                          disabled={!draft.trim()}
+                          onClick={() => void submit()}
+                          aria-label="Send message"
+                          title="Send message"
+                        >
+                          <ArrowRightIcon size={16} />
+                        </button>
+                      )}
                     </div>
-                    <span className="composer-hints" aria-hidden="true">
-                      <kbd>Enter</kbd> send · <kbd>Shift</kbd>+<kbd>Enter</kbd> newline
-                    </span>
-                    {runBusy && (
-                      <button className="btn btn-cancel" onClick={() => void cancelRun()}>
-                        Cancel
-                      </button>
-                    )}
-                    <button
-                      className="btn btn-send"
-                      disabled={runBusy || !draft.trim()}
-                      onClick={() => void submit()}
-                    >
-                      Send
-                    </button>
                   </div>
                 </div>
               </div>
