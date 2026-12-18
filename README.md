@@ -71,19 +71,21 @@ Run everything from the repository root.
 ### 2.1 Python environment
 
 ```powershell
-cd C:\Users\Kmai1\Documents\GitHub\Automation-Agent
+git clone https://github.com/ChiragPrasad2006/Automation-Agent.git
+cd Automation-Agent
 
-# Activate the shared environment
-D:\MLops\.venv\Scripts\Activate.ps1
+# Create and activate a virtual environment
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
 
-# Install or sync dependencies
-D:\MLops\.venv\Scripts\python.exe -m pip install -r requirements.txt
+# Install dependencies
+python -m pip install -r requirements.txt
 ```
 
 If `pip` resolves to a different interpreter, call the venv interpreter directly:
 
 ```powershell
-D:\MLops\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
 ### 2.2 Configuration
@@ -93,11 +95,11 @@ Copy-Item .env.example .env
 notepad .env
 ```
 
-Fill in at least:
+Optional local `llama.cpp` paths (leave blank if using cloud models or Ollama):
 
 ```dotenv
-LLAMA_SERVER_PATH=C:/llama.cpp/build/bin/Release/llama-server.exe
-LOCAL_GGUF_PATH=C:/models/Qwen3.5-9B-Instruct-Q8_0.gguf
+LLAMA_SERVER_PATH=C:/path/to/llama-server.exe
+LOCAL_GGUF_PATH=C:/path/to/model.gguf
 ```
 
 Cloud providers are optional — leave the keys blank to keep everything local:
@@ -124,7 +126,7 @@ cd ..
 
 ```powershell
 # From the repo root
-D:\MLops\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ```
 
 The server binds `127.0.0.1` only. On shutdown it terminates the supervised
@@ -152,12 +154,12 @@ Or run them in two separate PowerShell windows:
 
 ```powershell
 # Window 1
-cd C:\Users\Kmai1\Documents\GitHub\Automation-Agent
-D:\MLops\.venv\Scripts\Activate.ps1
-D:\MLops\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+cd <repo-root>
+.\.venv\Scripts\Activate.ps1
+python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 
 # Window 2
-cd C:\Users\Kmai1\Documents\GitHub\Automation-Agent\frontend
+cd <repo-root>\frontend
 npm run dev
 ```
 
@@ -218,8 +220,8 @@ the environment variables that hold the real paths.
 ### 4.2 Running llama-server manually (optional)
 
 ```powershell
-C:\llama.cpp\build\bin\Release\llama-server.exe `
-  -m C:\models\Qwen3.5-9B-Instruct-Q8_0.gguf `
+C:\path\to\llama-server.exe `
+  -m C:\path\to\model.gguf `
   -ngl 99 -c 65536 -fa on -ctk q8_0 -ctv q8_0 --jinja `
   --host 127.0.0.1 --port 8081
 ```
@@ -261,7 +263,7 @@ over REST:
 ```powershell
 curl.exe -X POST http://127.0.0.1:8000/api/projects `
   -H "Content-Type: application/json" `
-  -d "{\"root\": \"C:/Users/Kmai1/Documents/GitHub/MyProject\"}"
+  -d "{\"root\": \"C:/path/to/MyProject\"}"
 ```
 
 Registration scans the folder and stores a static summary: primary languages,
@@ -460,7 +462,7 @@ Event types: `run.started`, `step.started`, `token.delta`, `tool.proposed`,
 
 ```powershell
 # Full pytest suite
-D:\MLops\.venv\Scripts\python.exe -m pytest tests/ -q
+.\.venv\Scripts\python.exe -m pytest tests/ -q
 
 # Frontend typecheck and production build
 cd frontend
@@ -468,22 +470,22 @@ npx tsc --noEmit
 npm run build
 
 # Lint (pyflakes rules)
-D:\MLops\.venv\Scripts\ruff.exe check backend/ desktop_controller/ tests/ scripts/ --select F,E9
+.\.venv\Scripts\ruff.exe check backend/ desktop_controller/ tests/ scripts/ --select F,E9
 ```
 
 Extra scripts verify things the unit tests cannot cover on their own:
 
 ```powershell
 # Proves the Windows Job Object really kills the child process on close
-D:\MLops\.venv\Scripts\python.exe scripts\verify_job_object.py
+.\.venv\Scripts\python.exe scripts\verify_job_object.py
 
 # Drives a full run (tool -> approval pause -> approve -> completion) and
 # asserts the WebSocket event stream carries every expected event
-D:\MLops\.venv\Scripts\python.exe scripts\verify_e2e_flow.py
+.\.venv\Scripts\python.exe scripts\verify_e2e_flow.py
 
 # Exercises the Phase 2 REST surface: register a project, patch its settings,
 # list checkpoints and roll the working tree back
-D:\MLops\.venv\Scripts\python.exe scripts\verify_phase2_api.py
+.\.venv\Scripts\python.exe scripts\verify_phase2_api.py
 ```
 
 `scripts/run_dev_with_mock_provider.py` starts the backend with a scripted
@@ -591,10 +593,10 @@ is graded by assertions and pytest — never by the model's own report.
 
 ```powershell
 # Dry run: exercises the harness without llama-server.exe
-D:\MLops\.venv\Scripts\python.exe scripts\benchmark_models.py --mock --output-dir data\benchmarks
+.\.venv\Scripts\python.exe scripts\benchmark_models.py --mock --output-dir data\benchmarks
 
 # Compare the Q8/Q8 profiles
-D:\MLops\.venv\Scripts\python.exe scripts\benchmark_models.py `
+.\.venv\Scripts\python.exe scripts\benchmark_models.py `
   --profiles qwen35_9b_q8_64k,qwen35_9b_q8_86k,qwen35_9b_q8_96k `
   --output-dir data\benchmarks
 ```
@@ -920,7 +922,7 @@ Status: see [`PHASE8_TODO.md`](PHASE8_TODO.md) for the tracked checklist.
 winget install --id BurntSushi.ripgrep.MSVC -e --accept-package-agreements --accept-source-agreements
 
 # Sync Phase 8 dependencies (ddgs, beautifulsoup4, tree-sitter, tree-sitter-language-pack)
-D:\MLops\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
 ### 14.2 Multi-provider `.env` configuration & wire-safe tool names
@@ -964,7 +966,7 @@ NVIDIA_NIM_MODEL=minimaxai/minimax-m3.1-flash
 * `windows_mcp` (`stdio`): `uvx --python 3.13 windows-mcp serve --transport stdio` (`default_tier: 2`, `DisplayInventory`, `Screenshot`, and `Snapshot` overridable to Tier 0).
 * `windows_mcp_http` (`http`): `http://127.0.0.1:8083/mcp` (`uvx --python 3.13 windows-mcp serve --transport streamable-http --host 127.0.0.1 --port 8083`).
 
-`src-tauri/src/lib.rs` resolves `LOCAL_AGENT_PYTHON`, `.venv`, or `D:\MLops\.venv\Scripts\python.exe`, strips any stray `PYTHONPATH` before spawning the backend, attaches the spawned Python backend to a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), and tears down the entire process tree on `ExitRequested` / `Exit`.
+`src-tauri/src/lib.rs` resolves `LOCAL_AGENT_ROOT` (or walks up from the executable / current directory to find `backend/main.py`) and finds Python via `LOCAL_AGENT_PYTHON`, `.venv`, `venv`, `VIRTUAL_ENV`, or `python` on `PATH`, strips any stray `PYTHONPATH` before spawning the backend, attaches the spawned Python backend to a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), and tears down the entire process tree on `ExitRequested` / `Exit`.
 
 ```powershell
 # Build standalone Tauri desktop shell (produces target/release/local-agent-desktop.exe)
@@ -973,6 +975,6 @@ cargo build --release --features custom-protocol
 cd ..
 
 # Opt-in live MCP and Tauri smoke verification
-D:\MLops\.venv\Scripts\python.exe scripts\verify_live_mcp_and_tauri.py --mcp
-D:\MLops\.venv\Scripts\python.exe scripts\verify_live_mcp_and_tauri.py --tauri
+.\.venv\Scripts\python.exe scripts\verify_live_mcp_and_tauri.py --mcp
+.\.venv\Scripts\python.exe scripts\verify_live_mcp_and_tauri.py --tauri
 ```

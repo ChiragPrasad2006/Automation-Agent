@@ -4,7 +4,7 @@ Starts the app in-process, injects a scripted provider and drives a full run:
 tool call -> tool execution -> approval pause -> approve -> completion,
 asserting the WebSocket event stream carries every expected event.
 
-Run with:  D:\\MLops\\.venv\\Scripts\\python.exe scripts\\verify_e2e_flow.py
+Run with:  python scripts\verify_e2e_flow.py
 """
 
 from __future__ import annotations

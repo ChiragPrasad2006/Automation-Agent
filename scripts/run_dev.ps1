@@ -11,10 +11,13 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $env:PYTHONPATH = $null
 
 $PythonCandidates = @(
+    $env:LOCAL_AGENT_PYTHON,
     (Join-Path $RepoRoot '.venv\Scripts\python.exe'),
-    'D:\MLops\.venv\Scripts\python.exe'
-)
-$Python = $PythonCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    (Join-Path $RepoRoot 'venv\Scripts\python.exe'),
+    $(if ($env:VIRTUAL_ENV) { Join-Path $env:VIRTUAL_ENV 'Scripts\python.exe' })
+) | Where-Object { $_ -and (Test-Path $_) }
+
+$Python = $PythonCandidates | Select-Object -First 1
 if (-not $Python) {
     $Python = 'python'
 }

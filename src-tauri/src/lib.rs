@@ -220,20 +220,58 @@ pub struct BackendUrl {
     pub port: u16,
 }
 
-/// The repository root — the parent of `src-tauri/`.
+fn has_backend_entry(dir: &std::path::Path) -> bool {
+    dir.join("backend").join("main.py").exists()
+}
+
+/// Locate the application root containing `backend/main.py` without baking in
+/// developer-specific paths for installed users.
 fn repo_root() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
+    if let Ok(path) = std::env::var("LOCAL_AGENT_ROOT") {
+        let candidate = std::path::PathBuf::from(path.trim());
+        if !path.trim().is_empty() && has_backend_entry(&candidate) {
+            return candidate;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1) {
+            if has_backend_entry(ancestor) {
+                return ancestor.to_path_buf();
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            if has_backend_entry(ancestor) {
+                return ancestor.to_path_buf();
+            }
+        }
+    }
+    if let Some(parent) = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
+        if has_backend_entry(parent) {
+            return parent.to_path_buf();
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+}
+
+fn venv_python(env_dir: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        env_dir.join("Scripts").join("python.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        env_dir.join("bin").join("python")
+    }
 }
 
 /// The Python interpreter that runs the backend.
 ///
 /// Priority:
 /// 1. `LOCAL_AGENT_PYTHON` environment variable
-/// 2. `<repo_root>\.venv\Scripts\python.exe` (or `.venv/bin/python`)
-/// 3. `D:\MLops\.venv\Scripts\python.exe` (Windows shared MLops environment)
+/// 2. `<repo_root>/.venv` or `<repo_root>/venv`
+/// 3. Active `VIRTUAL_ENV` environment variable
 /// 4. `python` on PATH
 fn python_interpreter(root: &std::path::Path) -> String {
     if let Ok(path) = std::env::var("LOCAL_AGENT_PYTHON") {
@@ -242,22 +280,19 @@ fn python_interpreter(root: &std::path::Path) -> String {
             return trimmed.to_string();
         }
     }
-    #[cfg(windows)]
-    {
-        let venv_python = root.join(".venv").join("Scripts").join("python.exe");
-        if venv_python.exists() {
-            return venv_python.to_string_lossy().into_owned();
-        }
-        let mlops_python = std::path::Path::new(r"D:\MLops\.venv\Scripts\python.exe");
-        if mlops_python.exists() {
-            return mlops_python.to_string_lossy().into_owned();
+    for venv_name in [".venv", "venv"] {
+        let candidate = venv_python(&root.join(venv_name));
+        if candidate.exists() {
+            return candidate.to_string_lossy().into_owned();
         }
     }
-    #[cfg(not(windows))]
-    {
-        let venv_python = root.join(".venv").join("bin").join("python");
-        if venv_python.exists() {
-            return venv_python.to_string_lossy().into_owned();
+    if let Ok(venv) = std::env::var("VIRTUAL_ENV") {
+        let trimmed = venv.trim();
+        if !trimmed.is_empty() {
+            let candidate = venv_python(std::path::Path::new(trimmed));
+            if candidate.exists() {
+                return candidate.to_string_lossy().into_owned();
+            }
         }
     }
     "python".to_string()

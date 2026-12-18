@@ -5,7 +5,7 @@ Turn 2: propose a search/replace edit (tier 1) -> pauses with a unified diff.
 Turn 3: propose a test run (tier 2) -> pauses with the command.
 Turn 4: final summary.
 
-Run with:  D:\\MLops\\.venv\\Scripts\\python.exe scripts\\run_dev_with_mock_provider.py
+Run with:  python scripts\run_dev_with_mock_provider.py
 """
 
 from __future__ import annotations

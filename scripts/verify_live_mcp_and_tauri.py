@@ -2,9 +2,9 @@
 
 Opt-in verification helper meant to be run manually or by Antigravity Hydrogen:
 
-    D:\\MLops\\.venv\\Scripts\\python.exe scripts/verify_live_mcp_and_tauri.py --mcp
-    D:\\MLops\\.venv\\Scripts\\python.exe scripts/verify_live_mcp_and_tauri.py --tauri
-    D:\\MLops\\.venv\\Scripts\\python.exe scripts/verify_live_mcp_and_tauri.py --all
+    python scripts/verify_live_mcp_and_tauri.py --mcp
+    python scripts/verify_live_mcp_and_tauri.py --tauri
+    python scripts/verify_live_mcp_and_tauri.py --all
 """
 
 from __future__ import annotations
