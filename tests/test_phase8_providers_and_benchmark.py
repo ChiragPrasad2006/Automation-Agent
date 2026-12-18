@@ -163,3 +163,48 @@ async def test_benchmark_computes_real_tok_per_sec_from_provider_usage(
     assert result["gen_ms"] > 0
     expected = round(200 / (result["gen_ms"] / 1000), 2)
     assert result["tokens_per_sec"] == pytest.approx(expected, rel=1e-2)
+
+
+def test_local_gguf_and_ollama_labels_reflect_configured_model_and_kv_quant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("LOCAL_GGUF_PATH", raising=False)
+    monkeypatch.delenv("LLAMA_SERVER_PATH", raising=False)
+    monkeypatch.delenv("OLLAMA_MODEL", raising=False)
+
+    empty_settings = Settings(
+        AGENT_MODELS_CONFIG=REPO_ROOT / "config" / "models.yaml",
+        LOCAL_GGUF_PATH="",
+        LLAMA_SERVER_PATH="",
+        OLLAMA_MODEL="qwen3.5:9b",
+    )
+    empty_profiles = load_profiles(empty_settings)
+    assert empty_profiles["qwen35_9b_q8_64k"].label == "Local GGUF · KV Q8/Q8 · 64K"
+    assert empty_profiles["qwen35_9b_q8_64k"].model == ""
+    assert empty_profiles["qwen35_9b_q8_64k"].is_configured() is False
+    assert empty_profiles["ollama_local"].label == "Ollama Local (qwen3.5:9b)"
+
+    gguf_file = tmp_path / "Qwen3.5-9B-Q4_K_M.gguf"
+    server_file = tmp_path / "llama-server.exe"
+    gguf_file.write_bytes(b"GGUF")
+    server_file.write_bytes(b"MZ")
+
+    configured_settings = Settings(
+        AGENT_MODELS_CONFIG=REPO_ROOT / "config" / "models.yaml",
+        LOCAL_GGUF_PATH=str(gguf_file),
+        LLAMA_SERVER_PATH=str(server_file),
+        OLLAMA_MODEL="qwen3:8b",
+    )
+    configured_profiles = load_profiles(configured_settings)
+    for pid, ctx_tag in (
+        ("qwen35_9b_q8_64k", "64K"),
+        ("qwen35_9b_q8_86k", "86K"),
+        ("qwen35_9b_q8_96k", "96K"),
+    ):
+        prof = configured_profiles[pid]
+        assert prof.model == "Qwen3.5-9B-Q4_K_M"
+        assert prof.label == f"Qwen3.5-9B-Q4_K_M · KV Q8/Q8 · {ctx_tag}"
+        assert prof.kv_cache == "q8_0/q8_0"
+        assert prof.is_configured() is True
+    assert configured_profiles["ollama_local"].label == "Ollama Local (qwen3:8b)"
+

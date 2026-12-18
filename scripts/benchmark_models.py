@@ -1,6 +1,6 @@
 """Local model benchmark harness.
 
-Compares model profiles (local ``llama.cpp`` ``q8_0/q8_0`` at 64K / 86K / 96K,
+Compares model profiles (local ``llama.cpp`` with ``q8_0/q8_0`` KV cache at 64K / 86K / 96K,
 Ollama, or cloud OpenAI-compatible profiles) on ten realistic coding/agent tasks.
 
 Every task runs against an **isolated** copy of its fixture: the harness

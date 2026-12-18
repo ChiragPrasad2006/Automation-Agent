@@ -57,6 +57,21 @@ class ModelProfile(BaseModel):
     def health_url(self) -> str:
         return f"http://{self.host}:{self.port}/health"
 
+    def is_configured(self, resolved_api_key: str | None = None) -> bool:
+        """Return True when the runnable prerequisites for this profile exist."""
+        if self.kind is ProfileKind.LLAMA:
+            return bool(
+                self.model_path
+                and self.server_path
+                and Path(self.model_path).exists()
+                and Path(self.server_path).exists()
+            )
+        key = self.api_key if resolved_api_key is None else resolved_api_key
+        return bool(
+            (key or self.is_local)
+            and (self.base_url if self.kind is ProfileKind.OPENAI_COMPAT else True)
+        )
+
 
 class Settings(BaseSettings):
     """Runtime settings. Env vars use explicit aliases (see .env.example)."""
@@ -229,6 +244,8 @@ def load_profiles(settings: Settings) -> dict[str, ModelProfile]:
                 _env(str(entry.get("server_path_env") or "LLAMA_SERVER_PATH"))
                 or settings.llama_server_path
             )
+            if model_path and not model:
+                model = Path(model_path).stem
         elif kind is ProfileKind.OPENAI_COMPAT:
             base_url_env = str(entry.get("base_url_env") or "")
             api_key_env = str(entry.get("api_key_env") or "DSH_API_KEY")
@@ -265,9 +282,17 @@ def load_profiles(settings: Settings) -> dict[str, ModelProfile]:
             except ValueError:
                 pass
 
+        raw_label = str(entry.get("label") or profile_id)
+        if kind is ProfileKind.LLAMA and model and raw_label.startswith("Local GGUF"):
+            label = raw_label.replace("Local GGUF", model, 1)
+        elif profile_id == "ollama_local" and model and raw_label == "Ollama Local":
+            label = f"Ollama Local ({model})"
+        else:
+            label = raw_label
+
         profiles[profile_id] = ModelProfile(
             id=profile_id,
-            label=str(entry.get("label") or profile_id),
+            label=label,
             kind=kind,
             is_local=is_local,
             model=model,

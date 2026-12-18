@@ -59,7 +59,7 @@ profiles:
   model: hy4-flash-free
   fallbacks: []
 - id: ollama_local
-  label: Ollama Local (Qwen3.5 9B)
+  label: Ollama Local (qwen3.5:9b)
   kind: openai_compat
   is_local: true
   base_url_env: OLLAMA_API_URL
@@ -69,7 +69,7 @@ profiles:
   model: qwen3.5:9b
   fallbacks: []
 - id: qwen35_9b_q8_64k
-  label: Qwen3.5 9B · Q8/Q8 · 64K
+  label: Qwen3.5-9B-Instruct-Q8_0 · KV Q8/Q8 · 64K
   kind: llama
   is_local: true
   model_path_env: LOCAL_GGUF_PATH
@@ -95,8 +95,9 @@ profiles:
   ctx_size: 65536
   kv_cache: q8_0/q8_0
   fallbacks: []
+  model: Qwen3.5-9B-Instruct-Q8_0
 - id: qwen35_9b_q8_86k
-  label: Qwen3.5 9B · Q8/Q8 · 86K
+  label: Qwen3.5-9B-Instruct-Q8_0 · KV Q8/Q8 · 86K
   kind: llama
   is_local: true
   model_path_env: LOCAL_GGUF_PATH
@@ -122,8 +123,9 @@ profiles:
   ctx_size: 88064
   kv_cache: q8_0/q8_0
   fallbacks: []
+  model: Qwen3.5-9B-Instruct-Q8_0
 - id: qwen35_9b_q8_96k
-  label: Qwen3.5 9B · Q8/Q8 · 96K
+  label: Qwen3.5-9B-Instruct-Q8_0 · KV Q8/Q8 · 96K
   kind: llama
   is_local: true
   model_path_env: LOCAL_GGUF_PATH
@@ -149,3 +151,4 @@ profiles:
   ctx_size: 98304
   kv_cache: q8_0/q8_0
   fallbacks: []
+  model: Qwen3.5-9B-Instruct-Q8_0

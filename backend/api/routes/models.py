@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -32,19 +31,7 @@ def _describe(profile: Any, gateway: ModelGateway, manager: LlamaServerManager) 
         "model": profile.model,
         "ctx_size": profile.ctx_size,
         "kv_cache": profile.kv_cache,
-        "configured": (
-            bool(
-                profile.model_path
-                and profile.server_path
-                and Path(profile.model_path).exists()
-                and Path(profile.server_path).exists()
-            )
-            if profile.kind.value == "llama"
-            else bool(
-                (resolved_key or profile.is_local)
-                and (profile.base_url if profile.kind.value == "openai_compat" else True)
-            )
-        ),
+        "configured": profile.is_configured(resolved_key),
         "model_path": profile.model_path,
         "server_path": profile.server_path,
         "base_url": profile.base_url,

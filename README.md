@@ -182,8 +182,8 @@ you switch to a local profile from the **Models** panel in the UI (or
 Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so a crash, a
 model swap or a backend shutdown can never leave an orphan behind.
 
-The three local `llama.cpp` profiles use `q8_0/q8_0` KV-cache quantisation at
-64K, 86K, and 96K context lengths:
+The three local `llama.cpp` profiles apply `q8_0/q8_0` **KV-cache** quantisation
+(to your configured GGUF weight file, e.g. `Q4_K_M`) at 64K, 86K, and 96K context lengths:
 
 | Profile id         | Flags                                                     | Context |
 | ------------------ | --------------------------------------------------------- | ------- |
@@ -191,19 +191,19 @@ The three local `llama.cpp` profiles use `q8_0/q8_0` KV-cache quantisation at
 | `qwen35_9b_q8_86k` | `-ngl 99 -c 88064 -fa on -ctk q8_0 -ctv q8_0 --jinja`      | 86K     |
 | `qwen35_9b_q8_96k` | `-ngl 99 -c 98304 -fa on -ctk q8_0 -ctv q8_0 --jinja`      | 96K     |
 
-All three bind `--host 127.0.0.1 --port 8081`.
+All three bind `--host 127.0.0.1 --port 8081`. The UI dynamically labels them using the `LOCAL_GGUF_PATH` filename stem (`<model> · KV Q8/Q8 · 64K/86K/96K`).
 
-### 4.1 Testing Q8/Q8 (64K / 86K / 96K)
+### 4.1 Testing KV Q8/Q8 (64K / 86K / 96K)
 
 ```powershell
-# 1) Start the backend and open the UI, then pick "Qwen3.5 9B · Q8/Q8 · 64K"
+# 1) Start the backend and open the UI, then pick "<model> · KV Q8/Q8 · 64K"
 #    in the model dropdown. The backend launches llama-server with:
 #      -ngl 99 -c 65536 -fa on -ctk q8_0 -ctv q8_0 --jinja --host 127.0.0.1 --port 8081
 
 # 2) Watch the live VRAM pill in the header, and the server log:
 Get-Content .\data\logs\llama-server-qwen35_9b_q8_64k.log -Tail 40
 
-# 3) Switch to "Qwen3.5 9B · Q8/Q8 · 86K" in the Models panel.
+# 3) Switch to "<model> · KV Q8/Q8 · 86K" in the Models panel.
 #    The old process is killed (Job Object) and a new one starts with:
 #      -ngl 99 -c 88064 -fa on -ctk q8_0 -ctv q8_0 --jinja --host 127.0.0.1 --port 8081
 
@@ -595,13 +595,13 @@ is graded by assertions and pytest — never by the model's own report.
 # Dry run: exercises the harness without llama-server.exe
 .\.venv\Scripts\python.exe scripts\benchmark_models.py --mock --output-dir data\benchmarks
 
-# Compare the Q8/Q8 profiles
+# Compare the KV Q8/Q8 profiles (64K / 86K / 96K)
 .\.venv\Scripts\python.exe scripts\benchmark_models.py `
   --profiles qwen35_9b_q8_64k,qwen35_9b_q8_86k,qwen35_9b_q8_96k `
   --output-dir data\benchmarks
 ```
 
-`qwen35_9b_q8_64k`, `qwen35_9b_q8_86k`, and `qwen35_9b_q8_96k` all run `q8_0/q8_0` at 64K, 86K, and 96K. The harness reports the task pass rate, the
+`qwen35_9b_q8_64k`, `qwen35_9b_q8_86k`, and `qwen35_9b_q8_96k` all run `q8_0/q8_0` KV-cache quantisation at 64K, 86K, and 96K over your configured `LOCAL_GGUF_PATH` model (e.g. `Q4_K_M`). The harness reports the task pass rate, the
 invalid tool calls, the retries, the TTFT, the tokens/second, the peak VRAM
 (`pynvml`) and the estimated prompt tokens per profile, and writes
 `report.json` plus a readable `report.md` comparison table.

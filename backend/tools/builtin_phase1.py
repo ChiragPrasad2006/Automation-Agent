@@ -71,14 +71,6 @@ def register_builtin_tools(
     def _list_profiles() -> dict[str, Any]:
         items = []
         for profile in (profiles or {}).values():
-            configured = (
-                bool(profile.model_path and profile.server_path)
-                if profile.kind.value == "llama"
-                else bool(
-                    (profile.api_key or profile.is_local)
-                    and (profile.base_url if profile.kind.value == "openai_compat" else True)
-                )
-            )
             items.append(
                 {
                     "id": profile.id,
@@ -88,7 +80,7 @@ def register_builtin_tools(
                     "ctx_size": profile.ctx_size,
                     "kv_cache": profile.kv_cache,
                     "model": profile.model,
-                    "configured": configured,
+                    "configured": profile.is_configured(),
                 }
             )
         return {"profiles": items, "count": len(items)}
