@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -32,7 +33,12 @@ def _describe(profile: Any, gateway: ModelGateway, manager: LlamaServerManager) 
         "ctx_size": profile.ctx_size,
         "kv_cache": profile.kv_cache,
         "configured": (
-            bool(profile.model_path and profile.server_path)
+            bool(
+                profile.model_path
+                and profile.server_path
+                and Path(profile.model_path).exists()
+                and Path(profile.server_path).exists()
+            )
             if profile.kind.value == "llama"
             else bool(
                 (resolved_key or profile.is_local)

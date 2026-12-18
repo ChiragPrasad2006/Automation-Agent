@@ -218,3 +218,32 @@ profiles:
         body = test_client.get("/api/models").json()
         assert [p["id"] for p in body["profiles"]] == ["custom_local"]
         assert body["profiles"][0]["configured"] is False
+
+
+def test_llama_profile_with_missing_binary_reports_unconfigured(tmp_path, monkeypatch) -> None:
+    from backend.config import Settings
+
+    custom_yaml = tmp_path / "custom_models.yaml"
+    custom_yaml.write_text(
+        """
+default_profile: custom_local
+profiles:
+  - id: custom_local
+    label: Custom Local
+    kind: llama
+    is_local: true
+""".strip(),
+        encoding="utf-8",
+    )
+    app = create_app(
+        Settings(
+            AGENT_DB_PATH=tmp_path / "missing_bin.db",
+            AGENT_MODELS_CONFIG=custom_yaml,
+            AGENT_DEFAULT_PROFILE="custom_local",
+            LLAMA_SERVER_PATH=str(tmp_path / "does-not-exist-llama-server.exe"),
+            LOCAL_GGUF_PATH=str(tmp_path / "does-not-exist.gguf"),
+        )
+    )
+    with TestClient(app) as test_client:
+        body = test_client.get("/api/models").json()
+        assert body["profiles"][0]["configured"] is False
