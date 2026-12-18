@@ -54,6 +54,7 @@ export function HeaderBar(): JSX.Element {
   const switchingProfile = useAgentStore((s) => s.switchingProfile)
   const vram = useAgentStore((s) => s.vram)
   const backendOnline = useAgentStore((s) => s.backendOnline)
+  const backendStarting = useAgentStore((s) => s.backendStarting)
   const wsStatus = useAgentStore((s) => s.wsStatus)
   const runStatus = useAgentStore((s) => s.runStatus)
   const projects = useAgentStore((s) => s.projects)
@@ -96,8 +97,8 @@ export function HeaderBar(): JSX.Element {
       <div className="header-left">
         <span className={`status-dot ${backendOnline ? 'status-dot-on' : 'status-dot-off'}`} />
         <span className="status-text">
-          {backendOnline ? 'Online' : 'Offline'}
-          {wsStatus !== 'open' ? ` · ws ${wsStatus}` : ''}
+          {backendOnline ? 'Online' : backendStarting ? 'Starting…' : 'Offline'}
+          {wsStatus !== 'open' && backendOnline ? ` · ws ${wsStatus}` : ''}
         </span>
         {runStatus !== 'IDLE' && <span className="run-pill">{runStatus.toLowerCase()}</span>}
         {project && (

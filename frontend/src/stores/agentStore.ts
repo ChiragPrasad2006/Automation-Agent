@@ -74,6 +74,7 @@ interface AgentState {
   defaultProfileId: string
   vram: VramSnapshot | null
   backendOnline: boolean
+  backendStarting: boolean
   wsStatus: WsStatus
   runId: string
   runStatus: string
@@ -370,6 +371,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   defaultProfileId: '',
   vram: null,
   backendOnline: false,
+  backendStarting: false,
   wsStatus: 'idle',
   runId: '',
   runStatus: 'IDLE',
@@ -436,9 +438,10 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   bootstrap: async () => {
     if (bootstrapPromise) return bootstrapPromise
     bootstrapPromise = (async () => {
+    set({ backendStarting: true, error: null })
     try {
-      // Inside the Tauri shell the backend listens on a dynamic port — the
-      // URL has to be resolved before the first request.
+      // Inside the Tauri shell the backend listens on a dynamic port — wait
+      // until the background launcher reports /api/health ready.
       await resolveBackendBaseUrl()
       const [health, models, projects] = await Promise.all([
         apiClient.health(),
@@ -456,6 +459,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       const sessions = await apiClient.listSessions(activeProjectId)
       set({
         backendOnline: true,
+        backendStarting: false,
         profiles: models.profiles,
         defaultProfileId: models.default_profile,
         activeProfileId: initialProfileId,
@@ -479,7 +483,11 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         await get().newSession()
       }
     } catch (err) {
-      set({ backendOnline: false, error: err instanceof Error ? err.message : String(err) })
+      set({
+        backendOnline: false,
+        backendStarting: false,
+        error: err instanceof Error ? err.message : String(err),
+      })
     }
     })().finally(() => {
       bootstrapPromise = null

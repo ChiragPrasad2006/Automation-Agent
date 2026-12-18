@@ -897,11 +897,11 @@ cargo tauri build
 ```
 
 The shell picks a free localhost port (8000 preferred), spawns
-`python -m backend.main` through the configured Python interpreter
-(`LOCAL_AGENT_PYTHON`, `.venv`, or `python`), polls `/api/health` and exposes the
-`get_backend_url` command.  `frontend/src/config/env.ts` detects Tauri through
-`window.__TAURI_INTERNALS__` and resolves the backend URL before the first
-request — the regular browser mode is completely unaffected.  Closing the
+`python -m backend.main` in a background thread through the resolved Python interpreter
+(`LOCAL_AGENT_PYTHON` in env/`.env`, `.venv`, `venv`, `VIRTUAL_ENV`, `CONDA_PREFIX`, or a `PATH`/`py` Python with backend deps) so the desktop window never blocks, polls `/api/health`, and exposes
+`get_backend_url` + `get_backend_status`. `frontend/src/config/env.ts` detects Tauri through
+`window.__TAURI_INTERNALS__`, waits for backend readiness non-blockingly, and resolves the dynamic port before the first
+API call — the regular browser mode is completely unaffected. Closing the
 window kills the backend, which tears down the `llama-server.exe`, MCP server
 and desktop-controller children through their Job Objects.
 
@@ -967,7 +967,7 @@ NVIDIA_NIM_MODEL=minimaxai/minimax-m3.1-flash
 * `windows_mcp` (`stdio`): `uvx --python 3.13 windows-mcp serve --transport stdio` (`default_tier: 2`, `DisplayInventory`, `Screenshot`, and `Snapshot` overridable to Tier 0).
 * `windows_mcp_http` (`http`): `http://127.0.0.1:8083/mcp` (`uvx --python 3.13 windows-mcp serve --transport streamable-http --host 127.0.0.1 --port 8083`).
 
-`src-tauri/src/lib.rs` resolves `LOCAL_AGENT_ROOT` (or walks up from the executable / current directory to find `backend/main.py`) and finds Python via `LOCAL_AGENT_PYTHON`, `.venv`, `venv`, `VIRTUAL_ENV`, or `python` on `PATH`, strips any stray `PYTHONPATH` before spawning the backend, attaches the spawned Python backend to a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), and tears down the entire process tree on `ExitRequested` / `Exit`.
+`src-tauri/src/lib.rs` resolves `LOCAL_AGENT_ROOT` (or walks up from the executable / current directory to find `backend/main.py`) and finds Python via `LOCAL_AGENT_PYTHON` (env or `.env`), `.venv`, `venv`, `VIRTUAL_ENV`, `CONDA_PREFIX`, or `PATH`/`py -3`, strips any stray `PYTHONPATH` before spawning the backend on a background thread (capturing logs to `data/logs/backend-desktop.log` so startup never freezes the UI), attaches the spawned Python backend to a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), and tears down the entire process tree on `ExitRequested` / `Exit`.
 
 ```powershell
 # Build standalone Tauri desktop shell (produces target/release/local-agent-desktop.exe)

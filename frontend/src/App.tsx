@@ -20,6 +20,8 @@ export default function App(): JSX.Element {
   const sendMessage = useAgentStore((s) => s.sendMessage)
   const cancelRun = useAgentStore((s) => s.cancelRun)
   const runStatus = useAgentStore((s) => s.runStatus)
+  const backendOnline = useAgentStore((s) => s.backendOnline)
+  const backendStarting = useAgentStore((s) => s.backendStarting)
   const error = useAgentStore((s) => s.error)
   const clearError = useAgentStore((s) => s.clearError)
   const profiles = useAgentStore((s) => s.profiles)
@@ -143,6 +145,14 @@ export default function App(): JSX.Element {
           <div className="global-error" role="alert">
             <AlertIcon className="error-icon" />
             <span className="error-text">{error}</span>
+            {!backendOnline && !backendStarting && (
+              <button
+                className="btn btn-small"
+                onClick={() => void bootstrap()}
+              >
+                Retry
+              </button>
+            )}
             <button
               className="error-dismiss"
               onClick={clearError}

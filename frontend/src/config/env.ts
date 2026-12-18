@@ -56,24 +56,52 @@ interface TauriBackendUrl {
   port: number
 }
 
+interface TauriBackendStatus extends TauriBackendUrl {
+  ready: boolean
+  error?: string | null
+}
+
 /**
- * Resolve the backend URL of the desktop shell.
+ * Resolve the backend URL of the desktop shell and wait for it to boot.
  *
- * In a browser this is a no-op — the Vite environment variables stay in
- * place, so the regular dev mode is unaffected.
+ * The Tauri shell starts the Python backend in a background thread so the
+ * native window stays responsive while dependencies import.
  */
 export async function resolveBackendBaseUrl(): Promise<string> {
   if (!isTauri()) return apiBaseUrl
+  const internals = (window as unknown as {
+    __TAURI_INTERNALS__?: { invoke: <T = unknown>(cmd: string) => Promise<T> }
+  }).__TAURI_INTERNALS__
+  if (!internals) return apiBaseUrl
+
   try {
-    const internals = (window as unknown as {
-      __TAURI_INTERNALS__?: { invoke: (cmd: string) => Promise<TauriBackendUrl> }
-    }).__TAURI_INTERNALS__
-    if (!internals) return apiBaseUrl
-    const result = await internals.invoke('get_backend_url')
+    const deadline = Date.now() + 65_000
+    while (Date.now() < deadline) {
+      const status = await internals.invoke<TauriBackendStatus>('get_backend_status')
+      if (status?.url) setBackendBaseUrl(status.url)
+      if (status?.error) {
+        throw new Error(status.error)
+      }
+      if (status?.ready) {
+        return apiBaseUrl
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 200))
+    }
+    throw new Error('Timed out waiting for the local backend to become healthy.')
+  } catch (err) {
+    // Re-throw real backend startup failures; only fall back to get_backend_url
+    // if an older desktop shell does not expose get_backend_status.
+    const msg = err instanceof Error ? err.message : String(err)
+    if (!/not found|unknown command/i.test(msg)) {
+      throw err
+    }
+  }
+
+  try {
+    const result = await internals.invoke<TauriBackendUrl>('get_backend_url')
     if (result?.url) setBackendBaseUrl(result.url)
   } catch {
-    // The command is unavailable (a browser with a stray global, or an old
-    // shell) — the default URL stays in place.
+    // The command is unavailable — the default URL stays in place.
   }
   return apiBaseUrl
 }
