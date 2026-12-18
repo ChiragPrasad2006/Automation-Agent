@@ -28,6 +28,16 @@ profiles:
   base_url: https://integrate.api.nvidia.com/v1
   model: minimaxai/minimax-m3.1-flash
   fallbacks: []
+- id: ofm_big_pickle
+  label: Big Pickle (Our Free Model, cloud)
+  kind: openai_compat
+  is_local: false
+  base_url_env: OFM_API_URL
+  api_key_env: OFM_API_KEY
+  model_env: OFM_BIG_PICKLE_MODEL
+  base_url: http://127.0.0.1:18900/v1
+  model: big-pickle
+  fallbacks: []
 - id: ofm_deepseek_v41_flash
   label: DeepSeek V4.1 Flash (Our Free Model, cloud)
   kind: openai_compat
@@ -36,7 +46,7 @@ profiles:
   api_key_env: OFM_API_KEY
   model_env: OFM_DEEPSEEK_MODEL
   base_url: http://127.0.0.1:18900/v1
-  model: deepseek-v4.1-flash
+  model: deepseek-v4.1-flash-free
   fallbacks: []
 - id: ofm_tencent_hy4_flash
   label: Tencent HY4 Flash (Our Free Model, cloud)
@@ -46,7 +56,7 @@ profiles:
   api_key_env: OFM_API_KEY
   model_env: OFM_HY4_MODEL
   base_url: http://127.0.0.1:18900/v1
-  model: tencent/hy4-flash
+  model: hy4-flash-free
   fallbacks: []
 - id: ollama_local
   label: Ollama Local (Qwen3.5 9B)

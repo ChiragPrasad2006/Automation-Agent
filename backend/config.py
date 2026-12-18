@@ -101,10 +101,13 @@ class Settings(BaseSettings):
     )
     ofm_api_key: str = Field(default="", validation_alias="OFM_API_KEY")
     ofm_deepseek_model: str = Field(
-        default="deepseek-v4.1-flash", validation_alias="OFM_DEEPSEEK_MODEL"
+        default="deepseek-v4.1-flash-free", validation_alias="OFM_DEEPSEEK_MODEL"
     )
     ofm_hy4_model: str = Field(
-        default="tencent/hy4-flash", validation_alias="OFM_HY4_MODEL"
+        default="hy4-flash-free", validation_alias="OFM_HY4_MODEL"
+    )
+    ofm_big_pickle_model: str = Field(
+        default="big-pickle", validation_alias="OFM_BIG_PICKLE_MODEL"
     )
 
     nvidia_nim_api_url: str = Field(
@@ -176,6 +179,7 @@ _ENV_SETTING_MAP: dict[str, str] = {
     "OFM_API_KEY": "ofm_api_key",
     "OFM_DEEPSEEK_MODEL": "ofm_deepseek_model",
     "OFM_HY4_MODEL": "ofm_hy4_model",
+    "OFM_BIG_PICKLE_MODEL": "ofm_big_pickle_model",
     "NVIDIA_NIM_API_URL": "nvidia_nim_api_url",
     "NVIDIA_NIM_API_KEY": "nvidia_nim_api_key",
     "NVIDIA_NIM_MODEL": "nvidia_nim_model",

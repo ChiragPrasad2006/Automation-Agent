@@ -53,7 +53,7 @@ backend/
   storage/                db (aiosqlite), repository
 frontend/                 React 18 + TS + Vite (base './', Tauri-ready)
 src-tauri/                the Tauri v2 desktop shell (Phase 7 + Phase 8 Job Object)
-config/models.yaml        the 9 model profiles (llama.cpp, Ollama, OFM, NVIDIA NIM, DSH, Gemini)
+config/models.yaml        model profiles (llama.cpp, Ollama, OFM, NVIDIA NIM, DSH, Gemini)
 config/mcp_servers.yaml   the 5 MCP server templates (Phase 4 + Phase 8)
 config/agents.yaml        the multi-agent specialist profiles (Phase 7)
 skills/global/            the global SKILL.md catalogue
@@ -940,8 +940,9 @@ OLLAMA_MODEL=qwen3.5:9b
 # Our Free Model (use http://127.0.0.1:18899/v1 for DSH plugin local forward)
 OFM_API_URL=http://127.0.0.1:18900/v1
 OFM_API_KEY=your-ofm-local-forward-key
-OFM_DEEPSEEK_MODEL=deepseek-v4.1-flash
-OFM_HY4_MODEL=tencent/hy4-flash
+OFM_DEEPSEEK_MODEL=deepseek-v4.1-flash-free
+OFM_HY4_MODEL=hy4-flash-free
+OFM_BIG_PICKLE_MODEL=big-pickle
 
 # NVIDIA NIM
 NVIDIA_NIM_API_URL=https://integrate.api.nvidia.com/v1

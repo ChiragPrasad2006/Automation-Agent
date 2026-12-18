@@ -38,6 +38,7 @@ def test_models_yaml_has_q8_only_and_phase8_providers() -> None:
     assert profiles["ollama_local"].is_local is True
     assert profiles["ollama_local"].openai_base_url == "http://127.0.0.1:11434/v1"
 
+    assert "ofm_big_pickle" in profiles
     assert "ofm_deepseek_v41_flash" in profiles
     assert "ofm_tencent_hy4_flash" in profiles
     assert "deepseek_v41_flash_dsh" in profiles
@@ -45,6 +46,7 @@ def test_models_yaml_has_q8_only_and_phase8_providers() -> None:
     assert "gemini_cloud" in profiles
 
     for cloud_id in (
+        "ofm_big_pickle",
         "ofm_deepseek_v41_flash",
         "ofm_tencent_hy4_flash",
         "nvidia_minimax_m31_flash",
