@@ -13,13 +13,14 @@ The tests cover:
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 from backend.automation.models import AutomationRunStatus
-from backend.config import get_profiles, get_settings
+from backend.config import REPO_ROOT, get_profiles, get_settings
 from backend.core.state import AgentState, RunStatus
 from backend.main import create_app
 from backend.providers.privacy import SecretRedactor
@@ -35,8 +36,11 @@ from backend.telemetry.recorder import TelemetryRecorder
 
 @pytest.fixture
 def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
-    """A test client on an isolated database."""
+    """A test client on an isolated database and models config copy."""
+    isolated_models = tmp_path / "models.yaml"
+    shutil.copy2(REPO_ROOT / "config" / "models.yaml", isolated_models)
     monkeypatch.setenv("AGENT_DB_PATH", str(tmp_path / "phase7_secrets.db"))
+    monkeypatch.setenv("AGENT_MODELS_CONFIG", str(isolated_models))
     get_settings.cache_clear()
     get_profiles.cache_clear()
     app = create_app()
@@ -341,6 +345,15 @@ def test_secret_update_invalidates_cached_providers_and_reimport_is_idempotent(
     assert reimport.status_code == 200
     assert reimport.json()["imported"]["project_memory"] >= 1
     assert fact["id"]
+
+    # Re-importing must keep local GGUF profiles dynamic (no baked-in model/label).
+    import yaml
+
+    models_path = client.app.state.settings.resolved_models_config()
+    saved_models = yaml.safe_load(models_path.read_text(encoding="utf-8"))
+    llama_64k = next(p for p in saved_models["profiles"] if p["id"] == "qwen35_9b_q8_64k")
+    assert llama_64k["label"] == "Local GGUF · KV Q8/Q8 · 64K"
+    assert "model" not in llama_64k
 
 
 @pytest.mark.asyncio

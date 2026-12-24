@@ -619,11 +619,13 @@ fn backend_is_healthy(port: u16) -> bool {
 fn open_backend_log(root: &Path) -> Option<File> {
     let logs_dir = root.join("data").join("logs");
     fs::create_dir_all(&logs_dir).ok()?;
+    let log_path = logs_dir.join("backend-desktop.log");
+    // Truncate once, then reopen in append mode so stdout/stderr handles do not overwrite each other.
+    File::create(&log_path).ok()?;
     OpenOptions::new()
         .create(true)
-        .write(true)
-        .truncate(true)
-        .open(logs_dir.join("backend-desktop.log"))
+        .append(true)
+        .open(&log_path)
         .ok()
 }
 

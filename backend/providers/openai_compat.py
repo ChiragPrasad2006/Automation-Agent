@@ -163,7 +163,7 @@ class OpenAICompatProvider(ModelProvider):
                                 entry["id"] = call["id"]
                             function = call.get("function") or {}
                             if function.get("name"):
-                                entry["name"] = function["name"]
+                                entry["name"] += function["name"]
                             if function.get("arguments"):
                                 entry["arguments"] += function["arguments"]
                         if choice.get("finish_reason"):

@@ -15,7 +15,8 @@ from pydantic import BaseModel, Field
 
 from backend.agents.models import AgentProfile
 from backend.agents.registry import get_registry
-from backend.api.deps import get_repository
+from backend.api.deps import get_gateway, get_repository
+from backend.providers.gateway import ModelGateway
 from backend.storage.repository import Repository
 
 router = APIRouter(prefix="/api/agents", tags=["agents"])
@@ -54,8 +55,14 @@ async def list_agent_profiles(
 async def update_agent_profile(
     payload: UpdateAgentProfileRequest,
     repository: Repository = Depends(get_repository),
+    gateway: ModelGateway = Depends(get_gateway),
 ) -> dict[str, Any]:
     """Update one specialist profile and persist the override."""
+    if payload.profile_id is not None and payload.profile_id not in gateway.profiles:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown model profile: {payload.profile_id}",
+        )
     registry = get_registry()
     registry.set_overrides(await repository.list_agent_profiles())
 

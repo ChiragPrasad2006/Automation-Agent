@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import socket
@@ -112,6 +113,28 @@ async def test_cloud_egress_is_redacted_before_the_provider_is_called() -> None:
     sent = provider.received[0].messages[0].content
     assert "sk-abcdefghijklmnopqrstuvwxyz012345" not in sent
     assert "[REDACTED:openai_key]" in sent
+
+
+async def test_cloud_egress_redacts_tool_descriptions() -> None:
+    profiles = make_profiles()
+    router = ProviderRouter(profiles, llama_manager=None)  # type: ignore[arg-type]
+    provider = RecordingProvider()
+    router._providers["cloud"] = provider
+    gateway = ModelGateway(profiles, router)
+
+    request = ChatRequest(
+        messages=[ChatMessage(role="user", content="hello")],
+        tools=[
+            ToolSchema(
+                name="mcp.demo.tool",
+                description="Calls API with sk-abcdefghijklmnopqrstuvwxyz012345",
+            )
+        ],
+    )
+    _ = [delta async for delta in gateway.stream_chat("cloud", request)]
+    desc = provider.received[0].tools[0].description
+    assert "sk-abcdefghijklmnopqrstuvwxyz012345" not in desc
+    assert "[REDACTED:openai_key]" in desc
 
 
 async def test_local_profiles_are_not_redacted() -> None:
@@ -487,6 +510,144 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
         assert health["status"] == "healthy"
         log_text = Path(status.log_path or "").read_text(encoding="utf-8")
         assert "server_booting" in log_text
+    finally:
+        await manager.stop()
+        assert manager.status.running is False
+
+
+async def test_openai_compat_accumulates_chunked_tool_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _ChunkedStreamResponse:
+        status_code = 200
+
+        async def __aenter__(self) -> "_ChunkedStreamResponse":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def aiter_lines(self) -> AsyncIterator[str]:
+            chunks = [
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_split",
+                                        "function": {"name": "mcp__windows_mcp__", "arguments": "{"},
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "function": {"name": "DisplayInventory", "arguments": "}"},
+                                    }
+                                ]
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ]
+                },
+            ]
+            for chunk in chunks:
+                yield f"data: {json.dumps(chunk)}"
+            yield "data: [DONE]"
+
+    class _ChunkedAsyncClient:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        async def __aenter__(self) -> "_ChunkedAsyncClient":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        def stream(self, method: str, url: str, *, json: dict[str, Any], headers: dict[str, str]):
+            return _ChunkedStreamResponse()
+
+    monkeypatch.setattr(httpx, "AsyncClient", _ChunkedAsyncClient)
+    provider = OpenAICompatProvider(base_url="http://127.0.0.1:18900/v1", model="test-model")
+    request = ChatRequest(
+        messages=[ChatMessage(role="user", content="check displays")],
+        tools=[ToolSchema(name="mcp.windows_mcp.DisplayInventory", description="displays")],
+    )
+    deltas = [delta async for delta in provider.stream_chat(request)]
+    tool_deltas = [d for d in deltas if d.type is DeltaType.TOOL_CALL]
+    assert len(tool_deltas) == 1
+    assert tool_deltas[0].tool_call is not None
+    assert tool_deltas[0].tool_call.name == "mcp.windows_mcp.DisplayInventory"
+
+
+async def test_llama_manager_serializes_concurrent_start_and_swap(tmp_path: Path) -> None:
+    fake_gguf = tmp_path / "model.gguf"
+    fake_gguf.write_bytes(b"GGUF")
+    manager = LlamaServerManager(log_dir=tmp_path / "logs", health_timeout=5.0, poll_interval=0.05)
+
+    active = 0
+    max_active = 0
+    stopped: list[str] = []
+
+    class _FakeJob:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def terminate(self) -> None:
+            stopped.append(self.name)
+
+        def close(self) -> None:
+            return None
+
+    async def _fake_wait(profile: ModelProfile, timeout: float | None = None) -> bool:
+        await asyncio.sleep(0.05)
+        return True
+
+    def _fake_spawn(command: list[str], log_path: Path) -> tuple[int, Any, int]:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        name = log_path.stem
+        return (100 + len(stopped) + active, _FakeJob(name), 0)
+
+    orig_stop_unlocked = manager._stop_unlocked
+
+    async def _tracked_stop() -> None:
+        nonlocal active
+        if manager._current is not None:
+            active -= 1
+        await orig_stop_unlocked()
+
+    manager.build_command = lambda p: [p.server_path, "-m", p.model_path]  # type: ignore[method-assign]
+    manager._spawn_windows = _fake_spawn  # type: ignore[method-assign]
+    manager.wait_for_health = _fake_wait  # type: ignore[method-assign]
+    manager._stop_unlocked = _tracked_stop  # type: ignore[method-assign]
+
+    p1 = ModelProfile(
+        id="p1", label="P1", kind=ProfileKind.LLAMA, is_local=True,
+        server_path=sys.executable, model_path=str(fake_gguf), port=8081,
+    )
+    p2 = ModelProfile(
+        id="p2", label="P2", kind=ProfileKind.LLAMA, is_local=True,
+        server_path=sys.executable, model_path=str(fake_gguf), port=8081,
+    )
+
+    try:
+        r1, r2 = await asyncio.gather(manager.swap(p1), manager.swap(p2))
+        assert max_active == 1
+        assert len(stopped) == 1
+        assert r1.running is True and r2.running is True
+        assert manager.status.profile_id in {"p1", "p2"}
     finally:
         await manager.stop()
         assert manager.status.running is False

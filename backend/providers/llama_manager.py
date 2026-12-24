@@ -71,6 +71,7 @@ class LlamaServerManager:
         self.health_timeout = health_timeout
         self.poll_interval = poll_interval
         self._current: _RunningServer | None = None
+        self._lock = asyncio.Lock()
 
     # ------------------------------------------------------------------ helpers
     @property
@@ -124,46 +125,47 @@ class LlamaServerManager:
 
     # -------------------------------------------------------------------- start
     async def start(self, profile: ModelProfile) -> LlamaServerStatus:
-        """Start llama-server for the profile (replacing any running instance)."""
-        await self.stop()
-        command = self.build_command(profile)
-        self.log_dir.mkdir(parents=True, exist_ok=True)
-        log_path = self.log_dir / f"llama-server-{profile.id}.log"
+        """Start llama-server for the profile (serialized to prevent overlapping swaps)."""
+        async with self._lock:
+            await self._stop_unlocked()
+            command = self.build_command(profile)
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            log_path = self.log_dir / f"llama-server-{profile.id}.log"
 
-        if IS_WINDOWS:
-            pid, job, process_handle = await asyncio.to_thread(
-                self._spawn_windows, command, log_path
-            )
-            server = _RunningServer(
-                profile=profile, pid=pid, job=job, process_handle=process_handle,
-                log_path=log_path,
-            )
-        else:  # pragma: no cover - non-Windows fallback
-            with log_path.open("ab") as log_file:
-                process = await asyncio.create_subprocess_exec(
-                    *command, stdout=log_file, stderr=asyncio.subprocess.STDOUT
+            if IS_WINDOWS:
+                pid, job, process_handle = await asyncio.to_thread(
+                    self._spawn_windows, command, log_path
                 )
-            pid = process.pid
-            server = _RunningServer(profile=profile, pid=pid, log_path=log_path)
+                server = _RunningServer(
+                    profile=profile, pid=pid, job=job, process_handle=process_handle,
+                    log_path=log_path,
+                )
+            else:  # pragma: no cover - non-Windows fallback
+                with log_path.open("ab") as log_file:
+                    process = await asyncio.create_subprocess_exec(
+                        *command, stdout=log_file, stderr=asyncio.subprocess.STDOUT
+                    )
+                pid = process.pid
+                server = _RunningServer(profile=profile, pid=pid, log_path=log_path)
 
-        self._current = server
-        healthy = await self.wait_for_health(profile, timeout=self.health_timeout)
-        if not healthy:
-            tail = ""
-            if log_path.exists():
-                try:
-                    tail = log_path.read_text(encoding="utf-8", errors="replace")[-400:].strip()
-                except OSError:
-                    tail = ""
-            error = f"llama-server did not become healthy within {self.health_timeout:.0f}s"
-            if tail:
-                error = f"{error}: {tail}"
-            await self.stop()
-            return LlamaServerStatus(
-                profile_id=profile.id, pid=pid, health="failed", error=error,
-                log_path=str(log_path),
-            )
-        return self.status
+            self._current = server
+            healthy = await self.wait_for_health(profile, timeout=self.health_timeout)
+            if not healthy:
+                tail = ""
+                if log_path.exists():
+                    try:
+                        tail = log_path.read_text(encoding="utf-8", errors="replace")[-400:].strip()
+                    except OSError:
+                        tail = ""
+                error = f"llama-server did not become healthy within {self.health_timeout:.0f}s"
+                if tail:
+                    error = f"{error}: {tail}"
+                await self._stop_unlocked()
+                return LlamaServerStatus(
+                    profile_id=profile.id, pid=pid, health="failed", error=error,
+                    log_path=str(log_path),
+                )
+            return self.status
 
     def _spawn_windows(
         self, command: list[str], log_path: Path
@@ -188,7 +190,7 @@ class LlamaServerManager:
         return spawned.pid, job, spawned.process_handle
 
     # --------------------------------------------------------------------- stop
-    async def stop(self) -> None:
+    async def _stop_unlocked(self) -> None:
         server = self._current
         self._current = None
         if not server:
@@ -202,9 +204,12 @@ class LlamaServerManager:
             kernel32().CloseHandle(server.process_handle)
             server.process_handle = None
 
+    async def stop(self) -> None:
+        async with self._lock:
+            await self._stop_unlocked()
+
     async def swap(self, profile: ModelProfile) -> LlamaServerStatus:
         """Stop the running server (if any) and start the requested profile."""
-        await self.stop()
         return await self.start(profile)
 
     # ------------------------------------------------------------------- health

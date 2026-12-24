@@ -87,6 +87,22 @@ def test_switching_to_an_unknown_profile_returns_404(client: TestClient) -> None
     assert response.status_code == 404
 
 
+def test_updating_agent_profile_rejects_unknown_model_profile(client: TestClient) -> None:
+    bad = client.patch(
+        "/api/agents/profiles",
+        json={"id": "researcher", "profile_id": "does-not-exist"},
+    )
+    assert bad.status_code == 400
+    assert "does-not-exist" in bad.json()["detail"]
+
+    ok = client.patch(
+        "/api/agents/profiles",
+        json={"id": "researcher", "profile_id": "nvidia_minimax_m31_flash"},
+    )
+    assert ok.status_code == 200
+    assert ok.json()["profile_id"] == "nvidia_minimax_m31_flash"
+
+
 def test_session_crud_round_trip(client: TestClient) -> None:
     created = client.post("/api/sessions", json={"title": "First chat"})
     assert created.status_code == 200

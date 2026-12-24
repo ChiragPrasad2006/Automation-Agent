@@ -227,6 +227,7 @@ async def export_settings(
 @router.post("/settings/import")
 async def import_settings(
     payload: ImportPayload,
+    request: Request = None,  # type: ignore[assignment]
     gateway: ModelGateway = Depends(get_gateway),
     repository: Repository = Depends(get_repository),
     memory_manager: ProjectMemoryManager = Depends(get_memory_manager),
@@ -295,25 +296,32 @@ async def import_settings(
     imported["mcp_servers"] = len(servers)
 
     # The model profiles are configuration, not runtime state: they are
-    # written back to the YAML file so a restart keeps them.
+    # written back to the active YAML config path so a restart keeps them.
     model_profiles = config.get("model_profiles") or []
     if model_profiles:
-        _write_model_profiles(model_profiles)
+        app_settings = getattr(getattr(request, "app", None), "state", None)
+        resolved = getattr(app_settings, "settings", None)
+        config_path = resolved.resolved_models_config() if resolved is not None else None
+        _write_model_profiles(model_profiles, config_path=config_path)
     imported["model_profiles"] = len(model_profiles)
 
     return {"imported": imported, "secrets_imported": 0}
 
 
-def _write_model_profiles(profiles: list[dict[str, Any]]) -> None:
-    """Write the imported model profiles back to ``config/models.yaml``.
+def _write_model_profiles(
+    profiles: list[dict[str, Any]], config_path: Any = None
+) -> None:
+    """Write the imported model profiles back to the configured models YAML.
 
     Only the fields that are safe to persist are written — never an API key.
     """
+    from pathlib import Path
+
     import yaml
 
     from backend.config import REPO_ROOT
 
-    path = REPO_ROOT / "config" / "models.yaml"
+    path = Path(config_path) if config_path is not None else REPO_ROOT / "config" / "models.yaml"
     existing: dict[str, Any] = {}
     if path.exists():
         try:
@@ -335,11 +343,24 @@ def _write_model_profiles(profiles: list[dict[str, Any]]) -> None:
         if not profile_id:
             continue
         entry = dict(by_id.get(profile_id) or {"id": profile_id})
-        entry["label"] = str(profile.get("label") or profile_id)
-        entry["kind"] = str(profile.get("kind") or "openai_compat")
+        kind = str(profile.get("kind") or "openai_compat")
+        raw_label = str(profile.get("label") or profile_id)
+        entry["kind"] = kind
         entry["is_local"] = bool(profile.get("is_local", False))
-        if profile.get("model"):
-            entry["model"] = str(profile["model"])
+        if kind == "llama":
+            # Keep local GGUF label/model dynamic so exports stay portable across machines.
+            if " · KV " in raw_label:
+                entry["label"] = f"Local GGUF · KV {raw_label.split(' · KV ', 1)[1]}"
+            else:
+                entry["label"] = raw_label
+            entry.pop("model", None)
+        else:
+            if profile_id == "ollama_local" and raw_label.startswith("Ollama Local ("):
+                entry["label"] = "Ollama Local"
+            else:
+                entry["label"] = raw_label
+            if profile.get("model"):
+                entry["model"] = str(profile["model"])
         if profile.get("base_url"):
             entry["base_url"] = str(profile["base_url"])
         if profile.get("ctx_size"):

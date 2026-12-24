@@ -179,6 +179,10 @@ class ModelGateway:
             return request
         prepared = request.model_copy(deep=True)
         prepared.messages = self.redactor.redact_messages(prepared.messages)
+        prepared.tools = [
+            tool.model_copy(update={"description": self.redactor.redact_text(tool.description)})
+            for tool in prepared.tools
+        ]
         return prepared
 
     async def stream_chat(
