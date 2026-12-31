@@ -425,6 +425,20 @@ def terminate_process(spawned: SpawnedProcess, exit_code: int = 1) -> None:
         kernel32().TerminateProcess(spawned.process_handle, exit_code)
 
 
+def gpu_lease(name: str = "studio-gpu"):
+    """Hold a user-scoped byte lock. Windows releases it on process death."""
+    import msvcrt
+
+    handle = (Path.home() / f".{name}.lock").open("a+b")
+    try:
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError as exc:
+        handle.close()
+        raise RuntimeError(f"{name} is already in use") from exc
+    return handle
+
+
 def default_child_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
     """A minimal, secret-free environment for child processes."""
     env = {

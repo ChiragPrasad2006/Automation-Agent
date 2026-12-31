@@ -97,3 +97,23 @@ servers:
       DisplayInventory: { enabled: true, tier: 0 }
       Screenshot: { enabled: true, tier: 0 }
       Snapshot: { enabled: true, tier: 0 }
+
+  - server_id: kdenlive_mcp
+    name: Kdenlive MCP
+    transport: stdio
+    command: 'C:\Program Files\nodejs\node.exe'
+    args: ['D:\kdenlive-mcp-install\kdenlive-mcp-1.4.0-windows-x64\app\dist\cli.js', '--root', 'D:\ai-studio', '--client-id', 'codex-astra']
+    env_refs: []
+    headers_env_refs: []
+    enabled: false
+    default_tier: 2
+
+  - server_id: photocraft_mcp
+    name: PhotoCraft MCP
+    transport: stdio
+    command: 'D:\photocraft-bin-0.25.0\photocraft-cli.exe'
+    args: ['mcp', '--headless', '--automation-read-root', 'D:\ai-studio', '--automation-write-root', 'D:\ai-studio']
+    env_refs: []
+    headers_env_refs: []
+    enabled: false
+    default_tier: 2

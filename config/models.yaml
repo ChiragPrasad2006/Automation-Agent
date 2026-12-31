@@ -204,6 +204,7 @@ profiles:
   min_free_vram_mb: 5500
   fallback_profile_id: qwen35_9b_q8_86k
 - id: qwen35_35b_a3b_think_32k
+  # Calibrated for the 8 GiB card. Keep 29 CPU MoE layers and the pre-load guards together.
   label: Qwen3.5 35B A3B IQ4_XS · Thinking · 32K
   kind: llama
   is_local: true

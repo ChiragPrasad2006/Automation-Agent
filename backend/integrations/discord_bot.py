@@ -193,7 +193,7 @@ class DiscordBot:
 
         return json.dumps(scrub(value), ensure_ascii=False, default=str)
 
-    async def _send(self, channel_id: str, message: str, *, view: Any = None) -> None:
+    async def _send(self, channel_id: str, message: str, *, view: Any = None) -> bool | None:
         if not channel_id:
             return
         try:
@@ -224,7 +224,7 @@ class DiscordBot:
                 )
                 if view is not None:
                     view.message = sent
-                return
+                return True
             chunks = self._chunks(redacted)
             for index, chunk in enumerate(chunks):
                 await channel.send(
@@ -232,8 +232,52 @@ class DiscordBot:
                     view=view if index == len(chunks) - 1 else None,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
+            return True
         except Exception:
             logger.warning("Could not deliver Discord notification")
+
+    async def send_report(self, message: str):
+        return await self._send(self.state.settings.discord_reports_channel_id, message)
+
+    async def send_video_review(self, digest: str, message: str):
+        view = self._video_view(digest)
+        await self._send(self.state.settings.discord_approvals_channel_id, message, view=view)
+        return str(view.message.id) if view.message else ""
+
+    def _video_view(self, digest: str):
+        import discord
+        bot = self
+
+        class VideoReview(discord.ui.View):
+            def __init__(self):
+                super().__init__(timeout=None)
+                self.message = None
+
+            async def decide(self, interaction, approve):
+                if not bot._authorized(interaction) or str(interaction.channel_id) != str(
+                    bot.state.settings.discord_approvals_channel_id
+                ):
+                    await interaction.response.send_message("Unauthorized", ephemeral=True)
+                    return
+                await interaction.response.defer(ephemeral=True)
+                changed = await bot.state.repository.decide_video(
+                    digest, str(interaction.message.id), approve
+                )
+                if changed:
+                    await interaction.message.edit(view=None)
+                    self.stop()
+                action = "Approved for supervised upload" if approve else "Rejected"
+                await interaction.followup.send(action if changed else "Review unavailable", ephemeral=True)
+
+            @discord.ui.button(label="Approve", style=discord.ButtonStyle.success, custom_id="video:yes:" + digest)
+            async def approve(self, interaction, button):
+                await self.decide(interaction, True)
+
+            @discord.ui.button(label="Reject", style=discord.ButtonStyle.danger, custom_id="video:no:" + digest)
+            async def reject(self, interaction, button):
+                await self.decide(interaction, False)
+
+        return VideoReview()
 
     @staticmethod
     def _chunks(message: str) -> list[str]:
@@ -452,6 +496,8 @@ class DiscordBot:
                 self.tree = app_commands.CommandTree(self)
 
             async def setup_hook(self) -> None:
+                for row in await bot.state.repository.pending_video_reviews():
+                    self.add_view(bot._video_view(row["digest"]), message_id=int(row["message_id"]))
                 await self.tree.sync(guild=guild)
 
             async def on_ready(self) -> None:

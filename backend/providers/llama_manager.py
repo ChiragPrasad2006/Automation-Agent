@@ -26,6 +26,7 @@ from backend.execution.win_job import (
     IS_WINDOWS,
     WindowsJobObject,
     default_child_env,
+    gpu_lease,
     kernel32,
     resume,
     spawn_suspended,
@@ -234,7 +235,10 @@ class LlamaServerManager:
         self, profile: ModelProfile, command: list[str], log_path: Path
     ) -> _RunningServer:
         if IS_WINDOWS:
-            pid, job, handle = await asyncio.to_thread(self._spawn_windows, command, log_path)
+            # Studio takes this lock before calling stop() and keeps it through export.
+            # A concurrent launch either precedes that stop or is refused.
+            with gpu_lease():
+                pid, job, handle = await asyncio.to_thread(self._spawn_windows, command, log_path)
             return _RunningServer(profile, pid, job=job, process_handle=handle, log_path=log_path)
         with log_path.open("ab") as log_file:
             process = await asyncio.create_subprocess_exec(

@@ -10,6 +10,14 @@ import aiosqlite
 SCHEMA_VERSION = 7
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS video_reviews (
+    digest TEXT PRIMARY KEY,
+    episode_id TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL DEFAULT 'WAITING_APPROVAL',
+    message_id TEXT NOT NULL DEFAULT '',
+    decided_at TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS sessions (
     id          TEXT PRIMARY KEY,
     title       TEXT NOT NULL DEFAULT '',

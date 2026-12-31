@@ -28,7 +28,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, StrictBool
 
-from backend.automation.models import JobPermissions, TriggerType
+from backend.automation.models import JobPermissions, JobStatus, TriggerType
 from backend.automation.scheduler import AutomationScheduler
 from backend.api.deps import get_automation_scheduler
 from backend.projects.git_manager import GitError, GitManager
@@ -49,6 +49,7 @@ class CreateJobRequest(BaseModel):
     """The body of ``POST /api/automations/jobs``."""
 
     name: str = Field(min_length=1, description="A human-readable job name")
+    status: JobStatus = JobStatus.ACTIVE
     project_id: str = Field(default="", description="The workspace the job runs in")
     prompt: str = ""
     no_agent: StrictBool = False

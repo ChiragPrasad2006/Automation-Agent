@@ -27,6 +27,40 @@ class Repository:
             await conn.execute("PRAGMA foreign_keys = ON")
             yield conn
 
+    async def video_review(self, digest: str, *, episode_id: str = ""):
+        async with self._session() as conn:
+            if episode_id:
+                await conn.execute(
+                    "INSERT OR IGNORE INTO video_reviews(digest,episode_id) VALUES (?,?)",
+                    (digest, episode_id),
+                )
+                await conn.commit()
+            async with conn.execute("SELECT * FROM video_reviews WHERE digest=?", (digest,)) as cur:
+                return await cur.fetchone()
+
+    async def mark_video_sent(self, digest: str, message_id: str):
+        async with self._session() as conn:
+            await conn.execute("UPDATE video_reviews SET message_id=? WHERE digest=? AND message_id=''",
+                               (message_id, digest))
+            await conn.commit()
+
+    async def pending_video_reviews(self):
+        async with self._session() as conn:
+            async with conn.execute(
+                "SELECT * FROM video_reviews WHERE status='WAITING_APPROVAL' AND message_id<>''"
+            ) as cur:
+                return await cur.fetchall()
+
+    async def decide_video(self, digest: str, message_id: str, approved: bool) -> bool:
+        async with self._session() as conn:
+            result = await conn.execute(
+                "UPDATE video_reviews SET status=?, decided_at=? "
+                "WHERE digest=? AND message_id=? AND message_id<>'' AND status='WAITING_APPROVAL'",
+                ("APPROVED" if approved else "REJECTED", utc_now(), digest, message_id),
+            )
+            await conn.commit()
+            return result.rowcount == 1
+
     # ------------------------------------------------------------------ sessions
     async def create_session(
         self,

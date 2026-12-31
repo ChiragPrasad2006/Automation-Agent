@@ -30,6 +30,7 @@ from backend.api.routes import mcp as mcp_routes
 from backend.api.routes import memory as memory_routes
 from backend.api.routes import research as research_routes
 from backend.api.routes import settings as settings_routes
+from backend.api.routes import studio
 from backend.api.routes import skills as skills_routes
 from backend.api.ws import router as ws_router
 from backend.automation.harness import CookbookHarness
@@ -298,6 +299,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(harness.router)
     app.include_router(operator_controls.router)
     app.include_router(models.router)
+    app.include_router(studio.router)
     app.include_router(sessions.router)
     app.include_router(runs.router)
     app.include_router(projects.router)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from backend.api.deps import get_gateway, get_llama_manager, get_router, get_settings
@@ -18,6 +18,23 @@ router = APIRouter(prefix="/api/models", tags=["models"])
 
 class SwitchRequest(BaseModel):
     profile_id: str
+
+
+def require_loopback(request: Request) -> None:
+    if not request.client or request.client.host not in {"127.0.0.1", "::1"}:
+        raise HTTPException(403, "Loopback only")
+    if request.headers.get("origin") or request.url.hostname not in {"127.0.0.1", "::1", "localhost"}:
+        raise HTTPException(403, "Local service clients only")
+
+
+@router.post("/unload", dependencies=[Depends(require_loopback)])
+async def unload_model(request: Request, manager: LlamaServerManager = Depends(get_llama_manager)):
+    await manager.stop()
+    snapshot = request.app.state.vram.snapshot()
+    gpu = next((g for g in snapshot["gpus"] if g["index"] == 0), None)
+    if not gpu or manager.status.running:
+        raise HTTPException(503, "Cannot confirm model shutdown and GPU 0 telemetry")
+    return {"running": False, "free_vram_mb": gpu["free_mb"]}
 
 
 def _describe(profile: Any, gateway: ModelGateway, manager: LlamaServerManager) -> dict[str, Any]:

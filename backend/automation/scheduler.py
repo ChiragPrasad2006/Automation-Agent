@@ -494,7 +494,10 @@ class AutomationScheduler:
             from apscheduler.triggers.cron import CronTrigger
 
             try:
-                trigger = CronTrigger.from_crontab(expression)
+                if str(job.get("prompt", "")).startswith("studio-nightly-v1:"):
+                    trigger = CronTrigger.from_crontab(expression, timezone="UTC")
+                else:
+                    trigger = CronTrigger.from_crontab(expression)
             except ValueError as exc:
                 logger.warning("Invalid cron expression %r for job %s: %s", expression, job.get("id"), exc)
                 return
