@@ -28,6 +28,26 @@ profiles:
   base_url: https://integrate.api.nvidia.com/v1
   model: minimaxai/minimax-m3.1-flash
   fallbacks: []
+- id: nvidia_nemotron_3_ultra
+  label: Nemotron 3 Ultra 550B (NVIDIA NIM, cloud)
+  kind: openai_compat
+  is_local: false
+  base_url_env: NVIDIA_NIM_API_URL
+  api_key_env: NVIDIA_NIM_API_KEY
+  model_env: NVIDIA_NIM_ULTRA_MODEL
+  base_url: https://integrate.api.nvidia.com/v1
+  model: nvidia/nemotron-3-ultra-550b-a55b
+  fallbacks: []
+- id: nvidia_nemotron_35_super_vl
+  label: Nemotron 3.5 Super VL 120B (NVIDIA NIM, cloud)
+  kind: openai_compat
+  is_local: false
+  base_url_env: NVIDIA_NIM_API_URL
+  api_key_env: NVIDIA_NIM_API_KEY
+  model_env: NVIDIA_NIM_SUPER_VL_MODEL
+  base_url: https://integrate.api.nvidia.com/v1
+  model: nvidia/nemotron-3.5-super-vl-120b-a12b
+  fallbacks: []
 - id: ofm_big_pickle
   label: Big Pickle (Our Free Model, cloud)
   kind: openai_compat
@@ -58,6 +78,16 @@ profiles:
   base_url: http://127.0.0.1:18900/v1
   model: hy4-flash-free
   fallbacks: []
+- id: openrouter_deepseek_v41_flash
+  label: DeepSeek V4.1 Flash (OpenRouter, cloud)
+  kind: openai_compat
+  is_local: false
+  base_url_env: OPENROUTER_API_URL
+  api_key_env: OPENROUTER_API_KEY
+  model_env: OPENROUTER_DEEPSEEK_MODEL
+  base_url: https://openrouter.ai/api/v1
+  model: deepseek/deepseek-v4.1-flash-1214:floor
+  fallbacks: []
 - id: ollama_local
   label: Ollama Local
   kind: openai_compat
@@ -79,6 +109,8 @@ profiles:
   args:
   - -ngl
   - '99'
+  - -np
+  - '1'
   - -c
   - '65536'
   - -fa
@@ -94,6 +126,7 @@ profiles:
   - '8081'
   ctx_size: 65536
   kv_cache: q8_0/q8_0
+  enable_thinking: false
   fallbacks: []
 - id: qwen35_9b_q8_86k
   label: Local GGUF · KV Q8/Q8 · 86K
@@ -106,6 +139,8 @@ profiles:
   args:
   - -ngl
   - '99'
+  - -np
+  - '1'
   - -c
   - '88064'
   - -fa
@@ -121,6 +156,7 @@ profiles:
   - '8081'
   ctx_size: 88064
   kv_cache: q8_0/q8_0
+  enable_thinking: false
   fallbacks: []
 - id: qwen35_9b_q8_96k
   label: Local GGUF · KV Q8/Q8 · 96K
@@ -133,6 +169,8 @@ profiles:
   args:
   - -ngl
   - '99'
+  - -np
+  - '1'
   - -c
   - '98304'
   - -fa
@@ -148,6 +186,7 @@ profiles:
   - '8081'
   ctx_size: 98304
   kv_cache: q8_0/q8_0
+  enable_thinking: false
   fallbacks: []
 - id: qwen35_35b_a3b_iq4xs
   label: Qwen3.5 35B A3B IQ4_XS (RAM offload, 16K)

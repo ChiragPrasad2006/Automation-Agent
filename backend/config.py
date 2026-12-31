@@ -135,7 +135,7 @@ class Settings(BaseSettings):
     )
     nvidia_nim_api_key: str = Field(default="", validation_alias="NVIDIA_NIM_API_KEY")
     nvidia_nim_model: str = Field(
-        default="minimaxai/minimax-m3.1-flash", validation_alias="NVIDIA_NIM_MODEL"
+        default="nvidia/nemotron-3-ultra-550b-a55b", validation_alias="NVIDIA_NIM_MODEL"
     )
 
     gemini_api_key: str = Field(default="", validation_alias="GEMINI_API_KEY")
@@ -220,6 +220,7 @@ _ENV_SETTING_MAP: dict[str, str] = {
     "NVIDIA_NIM_API_URL": "nvidia_nim_api_url",
     "NVIDIA_NIM_API_KEY": "nvidia_nim_api_key",
     "NVIDIA_NIM_MODEL": "nvidia_nim_model",
+    "OPENROUTER_API_KEY": "openrouter_api_key",
     "GEMINI_API_KEY": "gemini_api_key",
     "GEMINI_MODEL": "gemini_model",
 }

@@ -119,8 +119,24 @@ class OpenAICompatProvider(ModelProvider):
             "temperature": request.temperature,
             "max_tokens": request.max_tokens,
         }
-        if self.enable_thinking is not None:
-            body["chat_template_kwargs"] = {"enable_thinking": self.enable_thinking}
+        effective_thinking = (
+            request.enable_thinking
+            if request.enable_thinking is not None
+            else self.enable_thinking
+        )
+        if effective_thinking is not None and (
+            self.is_local or self.enable_thinking is not None
+        ):
+            body["chat_template_kwargs"] = {"enable_thinking": effective_thinking}
+        if request.response_schema is not None and self.is_local:
+            body["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "response",
+                    "schema": request.response_schema,
+                    "strict": True,
+                },
+            }
         if request.tools:
             body["tools"] = self._tool_payload(request.tools, mapper=name_map)
 

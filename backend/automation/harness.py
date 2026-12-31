@@ -206,12 +206,20 @@ class CookbookHarness:
             raise ValueError("The independent reviewer must have no fallback profiles")
         return reviewer
 
-    async def _json(self, profile: str, prompt: str, priority: Priority):
+    async def _json(
+        self,
+        profile: str,
+        prompt: str,
+        priority: Priority,
+        schema: dict | None = None,
+    ):
         gateway = self.orchestrator.gateway
         request = ChatRequest(
             messages=[ChatMessage(role="user", content=prompt)],
             temperature=0,
             max_tokens=2048,
+            enable_thinking=False,
+            response_schema=schema,
         )
         parts = []
         async for delta in gateway.stream_chat(profile, request, priority=priority):
@@ -241,6 +249,7 @@ class CookbookHarness:
                 'of {"title":string,"acceptance_criteria":[string]}. No commands or tools.\n'
                 + json.dumps({"goal": goal}),
                 Priority.P1_INTERACTIVE,
+                PLAN.json_schema(),
             )
         )
         ws = HarnessWorkspace(self.directory / f"task_{uuid4().hex}")
@@ -299,6 +308,7 @@ class CookbookHarness:
             "string and defects array of strings. PASS requires all checks and criteria.\n"
             + json.dumps(data, ensure_ascii=False),
             priority,
+            Review.model_json_schema(),
         )
         return Review.model_validate_json(text)
 

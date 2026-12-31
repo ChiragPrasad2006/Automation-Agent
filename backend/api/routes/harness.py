@@ -4,7 +4,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import Field, ValidationError
 
 from backend.automation.harness import Options, Text
-from backend.providers.resource_scheduler import ResourceDeferred
+from backend.providers.resource_scheduler import Priority, ResourceDeferred
 
 router = APIRouter(prefix="/api/harness", tags=["harness"])
 
@@ -38,12 +38,20 @@ async def init_goal(payload: InitGoal, request: Request):
 
 @router.post("/{task_id}/step")
 async def step(task_id: str, request: Request):
-    return await _call(request.app.state.harness.run_next_task, task_id)
+    return await _call(
+        request.app.state.harness.run_next_task,
+        task_id,
+        priority=Priority.P1_INTERACTIVE,
+    )
 
 
 @router.post("/{task_id}/run-all")
 async def run_all(task_id: str, request: Request):
-    return await _call(request.app.state.harness.run_all, task_id)
+    return await _call(
+        request.app.state.harness.run_all,
+        task_id,
+        priority=Priority.P1_INTERACTIVE,
+    )
 
 
 @router.get("/{task_id}/status")

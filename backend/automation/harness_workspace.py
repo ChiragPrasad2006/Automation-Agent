@@ -131,7 +131,9 @@ class HarnessWorkspace:
         output = []
         if pytest:
             result = CommandRunner(self.folder / "logs", max_inline_bytes=12000).run(
-                [sys.executable, "-m", "pytest", "-q"], cwd=self.root, timeout=120
+                [sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider"],
+                cwd=self.root,
+                timeout=120,
             )
             output.append(
                 f"pytest exit code {result.exit_code}\n{result.stdout}\n{result.stderr}"
@@ -147,6 +149,8 @@ class HarnessWorkspace:
         paths = sorted(set(changes.rstrip("\0").split("\0")) - {""})
         for name in paths:
             if name.startswith(".agent_harness/"):
+                continue
+            if self.guard.is_ignored(self.root / name):
                 continue
             path = self.expected_path(name)
             if path.is_symlink():

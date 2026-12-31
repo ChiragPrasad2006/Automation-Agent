@@ -119,6 +119,8 @@ class ChatRequest(BaseModel):
     model: str = ""
     temperature: float = 0.7
     max_tokens: int = 2048
+    enable_thinking: bool | None = None
+    response_schema: dict[str, Any] | None = None
 
 
 class ModelProvider(abc.ABC):
