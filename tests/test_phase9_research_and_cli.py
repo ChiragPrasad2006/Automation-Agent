@@ -232,3 +232,37 @@ def test_oversized_sources_and_unicode_preserve_a_bounded_finding():
     assert len(json.dumps(brief)) < 4000
     assert brief["key_findings"][0]
     assert brief["primary_sources"] == []
+
+
+async def test_research_reads_allowlisted_checkout_dotenv_and_strongest_point(
+    research, tmp_path, monkeypatch
+):
+    registry, tools = research
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    (tmp_path / ".env").write_text(
+        "TAVILY_API_KEY=checkout-tavily-secret\nUNRELATED_KEY=must-not-leak\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "research_agent.py").write_text("""
+import json, os, sys
+_ = json.load(sys.stdin)
+assert os.environ.get('TAVILY_API_KEY') == 'checkout-tavily-secret'
+assert 'UNRELATED_KEY' not in os.environ
+print(json.dumps({
+    'fast_result': {'brief': {
+        'verified_claims': [],
+        'strongest_point': 'PEP 634 shipped in Python 3.10.',
+    }},
+    'leak': os.environ['TAVILY_API_KEY'],
+}))
+""")
+    result = await registry.execute(
+        "research.verify_claim", {"claim": "PEP 634 in Python 3.10", "max_sources": 3}
+    )
+    assert result["untrusted_external_data"] is True
+    assert result["verdict"] == "FAST"
+    assert result["key_findings"] == ["PEP 634 shipped in Python 3.10."]
+    saved = (tools.artifact_dir / (result["artifact_id"] + ".json")).read_text(
+        encoding="utf-8"
+    )
+    assert "checkout-tavily-secret" not in saved

@@ -178,3 +178,36 @@ class HarnessWorkspace:
         if self.git("diff", "--cached", "--name-only"):
             self.git("commit", "-qm", "Cookbook worker checkpoint")
         return diff[:64000], errors, "\n".join(output)
+
+    def goal_diff(self, base_commit_sha: str) -> tuple[str, list[str]]:
+        """Return cumulative diff and modified paths since the goal baseline commit."""
+        if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", base_commit_sha):
+            raise ValueError("Invalid baseline")
+        raw_names = self.git(
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            base_commit_sha,
+            "HEAD",
+        )
+        names = [
+            name
+            for name in sorted(set(raw_names.rstrip("\0").split("\0")) - {""})
+            if not name.startswith(".agent_harness/")
+        ]
+        if not names:
+            return "", []
+        diff = self.git(
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            base_commit_sha,
+            "HEAD",
+            "--",
+            *names,
+        )
+        return diff[:64000], names

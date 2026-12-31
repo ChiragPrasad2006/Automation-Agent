@@ -323,3 +323,110 @@ def test_rest_approval_after_restart_continues_run_all(tmp_path):
         assert result["tasks"][0]["attempts"] == 2
         assert (Path(result["worktree"]) / "answer.txt").read_text() == "second"
         assert not (root / "answer.txt").exists()
+
+
+async def test_multitask_goal_passes_cumulative_diff_without_false_repair(tmp_path):
+    """Task 2 reviewer sees both its incremental diff and cumulative goal diff."""
+    root = tmp_path / "source"
+    root.mkdir()
+    (root / "old.txt").write_text("original\n")
+    repo = Repository(str(tmp_path / "db.sqlite"))
+    await init_db(repo.db_path)
+    project = await repo.create_project(str(root))
+    profiles = {
+        name: ModelProfile(
+            id=name, label=name, kind="openai_compat", is_local=name == "local"
+        )
+        for name in ("local", DEFAULT_REVIEWER)
+    }
+    router = ProviderRouter(profiles, llama_manager=None)
+    worker, reviewer = Scripted(), Scripted()
+    router._providers.update({"local": worker, DEFAULT_REVIEWER: reviewer})
+    worker.responses.extend(
+        [
+            json.dumps(
+                [
+                    {
+                        "title": "Add math_utils.py",
+                        "acceptance_criteria": ["math_utils.py defines multiply"],
+                    },
+                    {
+                        "title": "Add test_math_utils.py",
+                        "acceptance_criteria": ["test_math_utils.py tests multiply"],
+                    },
+                ]
+            ),
+            ToolCall(
+                name="filesystem.create_file",
+                arguments={
+                    "path": "math_utils.py",
+                    "content": "def multiply(a, b):\n    return a * b\n",
+                    "overwrite": True,
+                },
+            ),
+            "Added math_utils.py",
+            ToolCall(
+                name="filesystem.create_file",
+                arguments={
+                    "path": "test_math_utils.py",
+                    "content": "from math_utils import multiply\nassert multiply(2, 3) == 6\n",
+                    "overwrite": True,
+                },
+            ),
+            "Added test_math_utils.py",
+        ]
+    )
+    reviewer.responses.extend(
+        [
+            '{"verdict":"PASS","summary":"Task 1 ok","defects":[]}',
+            '{"verdict":"PASS","summary":"Task 2 ok","defects":[]}',
+        ]
+    )
+    gateway = ModelGateway(profiles, router)
+    orchestration = Orchestrator(
+        gateway, register_phase2_tools(ToolRegistry()), repo, default_profile_id="local"
+    )
+    harness = CookbookHarness(
+        orchestrator=orchestration,
+        repository=repo,
+        scheduler=AsyncMock(),
+        artifact_dir=tmp_path / "artifacts",
+    )
+    initial = await harness.init_goal(
+        "Add multiply and test",
+        project["id"],
+        expected_files=["math_utils.py", "test_math_utils.py"],
+    )
+    task_id = initial["task_id"]
+    ws = harness._workspace(task_id)
+    rubric = json.loads((ws.state / "rubric.json").read_text(encoding="utf-8"))
+    base_sha = rubric["base_commit_sha"]
+    assert base_sha == rubric["checkpoint"] and len(base_sha) == 40
+
+    # Task 1
+    first = await harness.run_all(task_id)
+    assert first["status"] == "waiting_approval"
+    await harness.orchestrator.approve(first["run_id"])
+    after_t1 = await harness.run_all(task_id)
+    assert after_t1["tasks"][0]["passing"] is True
+    assert after_t1["tasks"][0]["attempts"] == 1
+    assert after_t1["status"] == "waiting_approval"
+    assert after_t1["tasks"][1]["id"] == "2"
+
+    # Task 2 completes on attempt 1 with no false repair cycle
+    await harness.orchestrator.approve(after_t1["run_id"])
+    final = await harness.run_all(task_id)
+    assert final["status"] == "completed"
+    assert final["tasks"][0]["passing"] and final["tasks"][0]["attempts"] == 1
+    assert final["tasks"][1]["passing"] and final["tasks"][1]["attempts"] == 1
+    assert len(reviewer.requests) == 2
+
+    # Parse evidence passed to Task 2 reviewer
+    prompt_t2 = reviewer.requests[1].messages[0].content
+    evidence_t2 = json.loads(prompt_t2.split("\n", 1)[1])
+    assert evidence_t2["base_commit_sha"] == base_sha
+    assert evidence_t2["modified_files"] == ["math_utils.py", "test_math_utils.py"]
+    assert "diff --git a/test_math_utils.py" in evidence_t2["diff"]
+    assert "diff --git a/math_utils.py" not in evidence_t2["diff"]
+    assert "diff --git a/math_utils.py" in evidence_t2["goal_diff"]
+    assert "diff --git a/test_math_utils.py" in evidence_t2["goal_diff"]

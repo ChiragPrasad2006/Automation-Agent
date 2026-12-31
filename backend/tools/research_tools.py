@@ -62,6 +62,8 @@ def compact_report(
                 sources.append(claim["source_url"])
             if claim.get("claim_text"):
                 findings.append(claim["claim_text"])
+        if not findings and (brief or {}).get("strongest_point"):
+            findings.append(brief["strongest_point"])
     confidence = judge.get("confidence", report.get("confidence"))
     verdict = (
         judge.get("outcome") or report.get("verdict") or ("FAST" if fast else "UNKNOWN")
@@ -88,6 +90,29 @@ def compact_report(
         else:
             findings[0] = findings[0][: len(findings[0]) // 2]
     return result
+
+
+def _read_allowlisted_dotenv(dotenv_path: Path, keys: tuple[str, ...]) -> dict[str, str]:
+    """Read only explicitly allowlisted provider keys from a checkout .env file."""
+    found: dict[str, str] = {}
+    if not dotenv_path.is_file() or dotenv_path.is_symlink():
+        return found
+    allowed = set(keys)
+    try:
+        for raw in dotenv_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            name = key.strip()
+            if name not in allowed:
+                continue
+            cleaned = value.strip().strip('"').strip("'")
+            if cleaned and not (cleaned.startswith("[") and cleaned.endswith("]")):
+                found[name] = cleaned
+    except OSError:
+        return {}
+    return found
 
 
 class ResearchTools:
@@ -130,9 +155,13 @@ class ResearchTools:
             args = [str(root / "research_agent.py")]
         else:
             return {**UNTRUSTED, "error": SETUP}
+        checkout_env = _read_allowlisted_dotenv(root / ".env", PROVIDER_KEYS)
         env = {
             key: self.store.resolve(
-                key, getattr(self.settings, key.lower(), "") or os.getenv(key, "")
+                key,
+                getattr(self.settings, key.lower(), "")
+                or os.getenv(key, "")
+                or checkout_env.get(key, ""),
             )
             for key in PROVIDER_KEYS
         }
