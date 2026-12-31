@@ -1138,8 +1138,8 @@ See [`PHASE10_TODO.md`](PHASE10_TODO.md) for the tracked checklist and gate stat
 
 ### `qwen35_35b_a3b_think_32k` profile & reasoning streaming
 
-- Adds `qwen35_35b_a3b_think_32k` in `config/models.yaml` (`ctx_size: 32768`, `kv_cache: q8_0/q8_0`, `no_mmap: true`, `enable_thinking: true`, `max_output_tokens: 8192`, `thinking_budget_tokens: 4096`, `min_free_ram_mb: 11500`, `min_free_vram_mb: 6500`, `fallback_profile_id: qwen35_9b_q8_86k`).
-- Existing `qwen35_35b_a3b_iq4xs` (16K non-thinking) and `qwen35_9b_q8_*` profiles are unchanged.
+- Adds `qwen35_35b_a3b_think_32k` in `config/models.yaml` (`ctx_size: 32768`, `kv_cache: q8_0/q8_0`, `--n-cpu-moe 29`, `no_mmap: true`, `enable_thinking: true`, `max_output_tokens: 8192`, `thinking_budget_tokens: 4096`, `min_free_ram_mb: 9500`, `min_free_vram_mb: 6500`, `fallback_profile_id: qwen35_9b_q8_86k`).
+- Updates `qwen35_35b_a3b_iq4xs` (16K non-thinking) to `--n-cpu-moe 29` and `min_free_ram_mb: 9500`; all `qwen35_9b_q8_*` and cloud profiles are unchanged.
 - `OpenAICompatProvider` parses `delta.reasoning_content` into `DeltaType.REASONING` (`ProviderDelta.reasoning_text`) without mixing thoughts into assistant `content`, and forwards `thinking_budget_tokens` only on local `llama.cpp` profiles when thinking is not disabled.
 - `Orchestrator` emits `reasoning.delta` WebSocket events separately from `token.delta`; `ChatTimeline.tsx` renders them in a collapsed `<details>` **Thinking** block.
 - `CookbookHarness._json()` continues passing `enable_thinking=False` and `response_schema` with `max_tokens=2048`.

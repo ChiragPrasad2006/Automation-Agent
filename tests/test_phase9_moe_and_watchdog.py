@@ -237,17 +237,20 @@ def test_phase9_no_mmap_profiles_and_probe(tmp_path, monkeypatch, modern):
     probe = Mock(return_value=CommandResult([], "", 0, help_text, "", 0))
     monkeypatch.setattr(CommandRunner, "run", probe)
     manager = LlamaServerManager(tmp_path)
-    for name in ("qwen35_35b_a3b_iq4xs", "glm47_flash_iq4xs"):
+    for name, expected_ram, expected_ncmoe in (
+        ("qwen35_35b_a3b_iq4xs", 9500, "29"),
+        ("glm47_flash_iq4xs", 11500, "32"),
+    ):
         profile = profiles[name]
         assert profile.enable_thinking is False and profile.no_mmap
         assert profile.ctx_size == 16384
-        assert (profile.min_free_ram_mb, profile.min_free_vram_mb) == (11500, 5500)
+        assert (profile.min_free_ram_mb, profile.min_free_vram_mb) == (expected_ram, 5500)
         assert profile.fallback_profile_id == "qwen35_9b_q8_86k"
         command = manager.build_command(profile)
         assert (
             command[3 : 3 + len(profile.args)]
             == (
-                "-ngl 99 --n-cpu-moe 32 -t 8 -ctk q8_0 -ctv q8_0 -fa on -c 16384 -ub 2048 --jinja --fit off"
+                f"-ngl 99 --n-cpu-moe {expected_ncmoe} -t 8 -ctk q8_0 -ctv q8_0 -fa on -c 16384 -ub 2048 --jinja --fit off"
             ).split()
         )
         assert ("--no-mmap" in command) is not modern

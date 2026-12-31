@@ -40,7 +40,7 @@ def test_qwen35_35b_a3b_think_32k_profile_and_command_building(tmp_path, monkeyp
     assert profile.max_output_tokens == 8192
     assert profile.thinking_budget_tokens == 4096
     assert profile.fallback_profile_id == "qwen35_9b_q8_86k"
-    assert profile.min_free_ram_mb == 11500
+    assert profile.min_free_ram_mb == 9500
     assert profile.min_free_vram_mb == 6500
     # Existing 16K non-thinking profile stays untouched.
     assert profiles["qwen35_35b_a3b_iq4xs"].enable_thinking is False
@@ -52,7 +52,7 @@ def test_qwen35_35b_a3b_think_32k_profile_and_command_building(tmp_path, monkeyp
     monkeypatch.setattr(CommandRunner, "run", probe)
     command = LlamaServerManager(tmp_path).build_command(profile)
     assert "--n-cpu-moe" in command
-    assert command[command.index("--n-cpu-moe") + 1] == "34"
+    assert command[command.index("--n-cpu-moe") + 1] == "29"
     assert "--load-mode" in command
     assert command[command.index("--load-mode") + 1] == "none"
     assert "--reasoning" in command and command[command.index("--reasoning") + 1] == "on"
