@@ -11,6 +11,7 @@ from backend.api.deps import get_gateway, get_llama_manager, get_router, get_set
 from backend.config import Settings
 from backend.providers.gateway import ModelGateway, ProviderRouter
 from backend.providers.llama_manager import LlamaServerManager
+from backend.providers.resource_scheduler import Priority, ResourceDeferred
 
 router = APIRouter(prefix="/api/models", tags=["models"])
 
@@ -66,10 +67,22 @@ async def switch_model(
         raise HTTPException(status_code=404, detail=f"Unknown profile '{payload.profile_id}'")
 
     if profile.kind.value == "llama":
+        scheduler = gateway.resource_scheduler
+        slot = None
         try:
-            status = await manager.swap(profile)
-        except (FileNotFoundError, ValueError) as exc:
+            if scheduler:
+                slot = await scheduler.acquire(Priority.P1_INTERACTIVE, profile.id, True)
+            gateway.check_capacity(profile)
+            status = manager.status
+            if not status.running or status.profile_id != profile.id:
+                status = await manager.swap(profile)
+        except ResourceDeferred as exc:
+            raise HTTPException(status_code=503, detail=exc.reason) from exc
+        except (OSError, ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            if slot is not None:
+                await scheduler.release(slot)
         if not status.running:
             raise HTTPException(
                 status_code=503,

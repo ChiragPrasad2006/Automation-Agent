@@ -432,3 +432,16 @@ async def test_the_orchestrator_pauses_for_an_mcp_tool_and_resumes(
     assert payload["untrusted_external_data"] is True
 
     await manager.shutdown_all()
+
+
+async def test_disconnect_does_not_reap_another_stdio_server(manager):
+    manager._configs["second"] = make_config(server_id="second")
+    try:
+        for server in ("mock_test", "second"):
+            state = await manager.connect_server(server)
+            assert state.status is McpServerStatus.CONNECTED, state.last_error
+        await manager.disconnect_server("second")
+        tools = await manager._clients["mock_test"].list_tools()
+        assert {tool.mcp_tool_name for tool in tools} == {"add_numbers", "echo_text"}
+    finally:
+        await manager.shutdown_all()

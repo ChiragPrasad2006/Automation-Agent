@@ -75,6 +75,18 @@ mod win_job {
         peak_job_memory_used: usize,
     }
 
+    #[repr(C)]
+    #[derive(Default)]
+    struct ThreadEntry {
+        size: u32,
+        usage: u32,
+        thread_id: u32,
+        process_id: u32,
+        base_priority: i32,
+        priority_delta: i32,
+        flags: u32,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> HANDLE;
@@ -87,6 +99,44 @@ mod win_job {
         fn AssignProcessToJobObject(h_job: HANDLE, h_process: HANDLE) -> BOOL;
         fn TerminateJobObject(h_job: HANDLE, u_exit_code: u32) -> BOOL;
         fn CloseHandle(h_object: HANDLE) -> BOOL;
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> HANDLE;
+        fn Thread32First(snapshot: HANDLE, entry: *mut ThreadEntry) -> BOOL;
+        fn Thread32Next(snapshot: HANDLE, entry: *mut ThreadEntry) -> BOOL;
+        fn OpenThread(access: u32, inherit: BOOL, id: u32) -> HANDLE;
+        fn ResumeThread(thread: HANDLE) -> u32;
+    }
+
+    // std::process closes the primary thread handle. A CREATE_SUSPENDED
+    // process has one thread, which we reopen only after job assignment.
+    pub fn resume_child(child: &Child) -> Result<(), String> {
+        const SNAP_THREADS: u32 = 4;
+        const SUSPEND_RESUME: u32 = 2;
+        let mut entry = ThreadEntry {
+            size: std::mem::size_of::<ThreadEntry>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(SNAP_THREADS, 0);
+            if snapshot as isize == -1 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            let mut found = Thread32First(snapshot, &mut entry);
+            while found != 0 && entry.process_id != child.id() {
+                found = Thread32Next(snapshot, &mut entry);
+            }
+            CloseHandle(snapshot);
+            if found != 0 {
+                let thread = OpenThread(SUSPEND_RESUME, 0, entry.thread_id);
+                if !thread.is_null() {
+                    let resumed = ResumeThread(thread);
+                    CloseHandle(thread);
+                    if resumed == 1 {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err("Could not resume the supervised backend".into())
     }
 
     /// Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
@@ -165,42 +215,33 @@ pub struct BackendProcess {
 }
 
 impl BackendProcess {
-    fn new(child: Child) -> Self {
+    fn start(command: &mut Command) -> Result<Self, String> {
         #[cfg(windows)]
-        let job = match win_job::JobObject::new_kill_on_close() {
-            Ok(job) => {
-                if job.assign_child(&child).is_ok() {
-                    Some(job)
-                } else {
-                    None
-                }
-            }
-            Err(_) => None,
+        let job = {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const CREATE_SUSPENDED: u32 = 4;
+            command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+            win_job::JobObject::new_kill_on_close()?
         };
-        Self {
+        let mut child = command.spawn().map_err(|error| error.to_string())?;
+        #[cfg(windows)]
+        if let Err(error) = job.assign_child(&child).and_then(|_| win_job::resume_child(&child)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        Ok(Self {
             child,
             #[cfg(windows)]
-            job,
-        }
+            job: Some(job),
+        })
     }
 
     fn shutdown(&mut self) {
         #[cfg(windows)]
-        {
-            if let Some(mut job) = self.job.take() {
-                job.terminate_and_close();
-            }
-            // Fallback tree kill in case Job Object assignment was unavailable.
-            let pid = self.child.id();
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let _ = Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+        if let Some(mut job) = self.job.take() {
+            job.terminate_and_close();
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -429,20 +470,56 @@ fn is_windowsapps_stub(path: &str) -> bool {
     path.to_ascii_lowercase().contains("\\microsoft\\windowsapps\\")
 }
 
-fn python_has_backend_deps(python: &str) -> bool {
-    let mut cmd = Command::new(python);
-    cmd.args(["-c", "import fastapi, uvicorn, aiosqlite"])
-        .env_remove("PYTHONPATH")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+// Only the trusted backend needs application settings. Discovery probes and
+// unrelated child tools must not inherit credentials or Python import paths.
+fn child_command(executable: &str, backend: bool) -> Command {
+    const OS_KEYS: &[&str] = &[
+        "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP",
+        "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
+        "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432",
+        "USERNAME", "COMPUTERNAME", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+        "HOME", "LANG", "LC_ALL", "CUDA_PATH", "CUDA_VISIBLE_DEVICES",
+    ];
+    const SETTINGS: &[&str] = &[
+        "AGENT_HOST", "AGENT_PORT", "AGENT_DB_PATH",
+        "AGENT_MODELS_CONFIG", "AGENT_MCP_CONFIG", "AGENT_DEFAULT_PROFILE",
+        "AGENT_MAX_STEPS", "LLAMA_SERVER_PATH", "LOCAL_GGUF_PATH",
+        "LLAMA_HOST", "LLAMA_PORT", "DSH_API_BASE_URL",
+        "DSH_API_KEY", "DSH_MODEL", "OLLAMA_API_URL",
+        "OLLAMA_API_KEY", "OLLAMA_MODEL", "OFM_API_URL",
+        "OFM_API_KEY", "OFM_DEEPSEEK_MODEL", "OFM_HY4_MODEL",
+        "OFM_BIG_PICKLE_MODEL", "NVIDIA_NIM_API_URL", "NVIDIA_NIM_API_KEY",
+        "NVIDIA_NIM_MODEL", "GEMINI_API_KEY", "GEMINI_MODEL",
+        "AGENT_CB_THRESHOLD", "AGENT_CB_COOLDOWN", "AGENT_DESKTOP_ENABLED",
+        "AGENT_DESKTOP_PORT", "DESKTOP_DRY_RUN", "AGENT_BACKGROUND_VRAM_THRESHOLD_MB",
+        "AGENT_DISCORD_ENABLED", "RESEARCH_AGENT_PATH", "RESEARCH_AGENT_PYTHON",
+        "DISCORD_BOT_TOKEN", "ALLOWED_DISCORD_USER_ID", "ALLOWED_DISCORD_GUILD_ID",
+        "DISCORD_REPORTS_CHANNEL_ID", "DISCORD_APPROVALS_CHANNEL_ID", "LOCAL_MOE_GGUF_PATH",
+        "LOCAL_GLM_GGUF_PATH", "OPENROUTER_API_KEY", "EXA_API_KEY",
+        "TAVILY_API_KEY",
+    ];
+    let mut command = Command::new(executable);
+    command.env_clear();
+    for key in OS_KEYS.iter().chain(if backend { SETTINGS } else { &[] }.iter()) {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
     }
-    matches!(cmd.status(), Ok(status) if status.success())
+    command
+}
+
+fn probe(executable: &str, args: &[&str]) -> Result<std::process::Output, String> {
+    let mut command = child_command(executable, false);
+    command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let process = BackendProcess::start(&mut command)?;
+    process.child.wait_with_output().map_err(|error| error.to_string())
+}
+
+fn python_has_backend_deps(python: &str) -> bool {
+    matches!(
+        probe(python, &["-I", "-c", "import fastapi, uvicorn, aiosqlite"]),
+        Ok(out) if out.status.success()
+    )
 }
 
 fn discover_path_pythons() -> Vec<String> {
@@ -462,15 +539,8 @@ fn discover_path_pythons() -> Vec<String> {
 
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
         for exe_name in ["python", "python3"] {
-            if let Ok(out) = Command::new("where.exe")
-                .arg(exe_name)
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-            {
+            if let Ok(out) = probe("where.exe", &[exe_name]) {
                 if out.status.success() {
                     for line in String::from_utf8_lossy(&out.stdout).lines() {
                         push_unique(line.to_string());
@@ -478,11 +548,7 @@ fn discover_path_pythons() -> Vec<String> {
                 }
             }
         }
-        if let Ok(out) = Command::new("py")
-            .args(["-3", "-c", "import sys; print(sys.executable)"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
+        if let Ok(out) = probe("py", &["-3", "-I", "-c", "import sys; print(sys.executable)"]) {
             if out.status.success() {
                 for line in String::from_utf8_lossy(&out.stdout).lines() {
                     push_unique(line.to_string());
@@ -494,7 +560,7 @@ fn discover_path_pythons() -> Vec<String> {
     #[cfg(not(windows))]
     {
         for exe_name in ["python3", "python"] {
-            if let Ok(out) = Command::new("which").arg(exe_name).output() {
+            if let Ok(out) = probe("which", &[exe_name]) {
                 if out.status.success() {
                     for line in String::from_utf8_lossy(&out.stdout).lines() {
                         push_unique(line.to_string());
@@ -620,8 +686,6 @@ fn open_backend_log(root: &Path) -> Option<File> {
     let logs_dir = root.join("data").join("logs");
     fs::create_dir_all(&logs_dir).ok()?;
     let log_path = logs_dir.join("backend-desktop.log");
-    // Truncate once, then reopen in append mode so stdout/stderr handles do not overwrite each other.
-    File::create(&log_path).ok()?;
     OpenOptions::new()
         .create(true)
         .append(true)
@@ -657,11 +721,10 @@ fn spawn_backend(
         .map(Stdio::from)
         .unwrap_or_else(Stdio::null);
 
-    let mut command = Command::new(&interpreter);
+    let mut command = child_command(&interpreter, true);
     command
         .args(["-m", "backend.main"])
         .current_dir(root)
-        .env_remove("PYTHONPATH")
         .env("AGENT_HOST", "127.0.0.1")
         .env("AGENT_PORT", port.to_string())
         .env("PYTHONIOENCODING", "utf-8")
@@ -670,23 +733,11 @@ fn spawn_backend(
         .stdout(stdout_cfg)
         .stderr(Stdio::piped());
 
-    #[cfg(windows)]
-    {
-        // No console window for the backend in a release build.
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let mut child = command.spawn().map_err(|error| {
-        format!(
-            "Could not start the backend with {:?}: {error}",
-            interpreter
-        )
-    })?;
+    let mut process = BackendProcess::start(&mut command)
+        .map_err(|error| format!("Could not start the backend with {interpreter:?}: {error}"))?;
 
     let stderr_tail = Arc::new(Mutex::new(String::new()));
-    let stderr_handle = child.stderr.take().map(|stderr_pipe| {
+    let stderr_handle = process.child.stderr.take().map(|stderr_pipe| {
         let tail_ref = Arc::clone(&stderr_tail);
         let mut file_sink = log_file;
         std::thread::spawn(move || {
@@ -720,7 +771,7 @@ fn spawn_backend(
         })
     });
 
-    Ok((BackendProcess::new(child), interpreter, stderr_tail, stderr_handle))
+    Ok((process, interpreter, stderr_tail, stderr_handle))
 }
 
 /// Wait for the backend to become healthy, failing fast if the child exits early.
@@ -866,6 +917,45 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("local_agent_{label}_{nanos}"));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn discovery_probe_uses_supervised_output() {
+        let out = probe("cmd.exe", &["/D", "/C", "echo ready"]).expect("probe");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ready");
+        let command = child_command("cmd.exe", false);
+        assert!(command.get_envs().all(|(key, _)| !matches!(
+            key.to_str(), Some("PYTHONPATH" | "DISCORD_BOT_TOKEN" | "OFM_API_KEY")
+        )));
+    }
+
+    #[test]
+    fn log_survives_reopening() {
+        let dir = make_temp_dir("log");
+        open_backend_log(&dir).unwrap().write_all(b"one").unwrap();
+        open_backend_log(&dir).unwrap().write_all(b"two").unwrap();
+        assert_eq!(fs::read(dir.join("data/logs/backend-desktop.log")).unwrap(), b"onetwo");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn supervised_child_resumes_and_exits_on_shutdown() {
+        let dir = make_temp_dir("sidecar");
+        let mut command = Command::new("cmd.exe");
+        command.current_dir(&dir).args(["/D", "/C", "echo ready>started & for /L %i in (1,1,9999999) do @rem wait"]);
+        let mut backend = BackendProcess::start(&mut command).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dir.join("started").exists() && Instant::now() < deadline {
+            sleep(Duration::from_millis(20));
+        }
+        assert!(dir.join("started").exists());
+        assert!(backend.child.try_wait().unwrap().is_none());
+        backend.shutdown();
+        assert!(backend.child.try_wait().unwrap().is_some());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

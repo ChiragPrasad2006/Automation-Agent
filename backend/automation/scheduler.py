@@ -22,6 +22,8 @@ Every lifecycle change emits a typed WebSocket event:
 from __future__ import annotations
 
 import asyncio
+import hashlib
+from datetime import datetime, timezone
 import logging
 import time
 from pathlib import Path
@@ -65,6 +67,9 @@ class AutomationScheduler:
         self.debounce_seconds = float(debounce_seconds)
         self._scheduler = scheduler
         self._started = False
+        self.emergency_stopped = False
+        self._dispatch_lock = asyncio.Lock()
+        self._missed_heartbeats: dict[str, str] = {}
         self._jobs: dict[str, dict[str, Any]] = {}
         self._run_tasks: dict[str, asyncio.Task[AutomationRunRecord]] = {}
         self._watchers: dict[str, Any] = {}
@@ -92,6 +97,8 @@ class AutomationScheduler:
         )
 
     async def _emit_run_update(self, run: dict[str, Any]) -> None:
+        if run.get("status") == AutomationRunStatus.SILENT.value:
+            return
         await self._publish(
             EventType.AUTOMATION_RUN_UPDATE, {"run": run, "run_id": run.get("id", "")}
         )
@@ -115,16 +122,58 @@ class AutomationScheduler:
         if not getattr(self._scheduler, "running", False):
             self._scheduler.start()
         self._started = True
+        self.emergency_stopped = False
+        self._scheduler.add_job(
+            self.check_heartbeats, "interval", seconds=30, id="automation:heartbeats",
+            replace_existing=True, max_instances=1, coalesce=True,
+        )
         await self.hydrate()
         logger.info("Automation scheduler started")
+
+    async def emergency_stop(self) -> dict[str, int]:
+        """Latch the dispatch guard, persist pauses, and drain active executions."""
+        self.emergency_stopped = True
+        async with self._dispatch_lock:
+            jobs = await self.repository.list_automation_jobs()
+            paused = 0
+            for job in jobs:
+                if job["status"] == "active":
+                    await self.pause_job(job["id"])
+                    paused += 1
+                else:
+                    await self._disarm(job["id"])
+            runs = await self.repository.list_active_automation_runs()
+            ids = set(self._run_tasks) | {run["id"] for run in runs}
+            cancelled = 0
+            for run_id in ids:
+                cancelled += int(await self.cancel_run(run_id))
+            return {"paused_jobs": paused, "cancelled_runs": cancelled}
+
+    async def check_heartbeats(self) -> None:
+        """Alert once per missed window, anchored to the last successful tick."""
+        if self.emergency_stopped:
+            return
+        now = datetime.now(timezone.utc)
+        for job in await self.repository.list_automation_jobs():
+            expected = job["expected_interval_minutes"]
+            if not expected or job["status"] != "active" or job["trigger_type"] == "manual":
+                continue
+            anchor = job["last_heartbeat_at"] or job["created_at"]
+            if self._missed_heartbeats.get(job["id"]) == anchor:
+                continue
+            if (now - datetime.fromisoformat(anchor)).total_seconds() > expected * 60:
+                await self.create_notification(
+                    job_id=job["id"], kind="missed_heartbeat", severity="warning",
+                    title=f"Missed heartbeat: {job['name'] or job['id']}",
+                    message=f"No successful tick in the expected {expected:g} minute window.",
+                )
+                self._missed_heartbeats[job["id"]] = anchor
 
     async def shutdown(self) -> None:
         """Stop the scheduler, the watchers and the in-flight runs."""
         self._started = False
-        for task in list(self._run_tasks.values()):
-            if not task.done():
-                task.cancel()
-        self._run_tasks.clear()
+        for run_id in list(self._run_tasks):
+            await self.cancel_run(run_id)
         for watcher in list(self._watchers.values()):
             try:
                 watcher.stop()
@@ -159,6 +208,11 @@ class AutomationScheduler:
         permissions: JobPermissions | dict[str, Any] | None = None,
         timeout_minutes: int = 30,
         max_retries: int = 0,
+        no_agent: bool = False,
+        no_agent_gate_script: str = "",
+        allow_memory: bool = False,
+        expected_interval_minutes: float = 0,
+        harness_task_id: str = "",
         status: JobStatus | str = JobStatus.ACTIVE,
     ) -> dict[str, Any]:
         """Create a job and arm its trigger."""
@@ -167,25 +221,49 @@ class AutomationScheduler:
         else:
             permission_payload = dict(permissions or {})
 
-        job = await self.repository.create_automation_job(
-            {
-                "id": new_id("job"),
-                "name": name,
-                "project_id": project_id,
-                "prompt": prompt,
-                "profile_id": profile_id,
-                "trigger_type": TriggerType(trigger_type).value,
-                "trigger_config": dict(trigger_config or {}),
-                "status": JobStatus(status).value,
-                "permissions": permission_payload,
-                "timeout_minutes": int(timeout_minutes),
-                "max_retries": int(max_retries),
-            }
-        )
+        payload = {
+            "id": new_id("job"),
+            "name": name,
+            "project_id": project_id,
+            "prompt": prompt,
+            "profile_id": profile_id,
+            "trigger_type": TriggerType(trigger_type).value,
+            "trigger_config": dict(trigger_config or {}),
+            "status": JobStatus(status).value,
+            "permissions": permission_payload,
+            "timeout_minutes": int(timeout_minutes),
+            "max_retries": int(max_retries),
+            "no_agent": no_agent,
+            "no_agent_gate_script": no_agent_gate_script,
+            "allow_memory": allow_memory,
+            "expected_interval_minutes": expected_interval_minutes,
+            "harness_task_id": harness_task_id,
+        }
+        await self._authorize_job(payload)
+        job = await self.repository.create_automation_job(payload)
         self._jobs[job["id"]] = job
         await self._arm(job)
         await self._emit_job_status(job)
         return job
+
+    async def _authorize_job(self, payload: dict[str, Any], current: dict[str, Any] | None = None) -> None:
+        if self.emergency_stopped:
+            raise ValueError("Automation scheduler is stopped")
+        if "gate_sha256" in payload or "last_heartbeat_at" in payload:
+            raise ValueError("Only the scheduler can update gate authorization or heartbeat")
+        model = AutomationJob.model_validate({**(current or {}), **payload})
+        if current and current.get("harness_task_id") != model.harness_task_id:
+            if any(row["job_id"] == model.id for row in await self.repository.list_active_automation_runs()):
+                raise ValueError("Cannot change the harness task during an active run")
+        if model.no_agent and not model.no_agent_gate_script:
+            raise ValueError("no_agent requires a probe script")
+        if "no_agent_gate_script" in payload:
+            payload["gate_sha256"] = ""
+            if model.no_agent_gate_script:
+                path = await self.worker.gate_script(model)
+                payload["gate_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        elif model.no_agent_gate_script and "project_id" in payload and current and model.project_id != current["project_id"]:
+            raise ValueError("Reauthorize the probe when changing projects")
 
     async def update_job(
         self, job_id: str, updates: dict[str, Any]
@@ -201,6 +279,10 @@ class AutomationScheduler:
         if "status" in payload and payload["status"] is not None:
             payload["status"] = JobStatus(payload["status"]).value
 
+        current = await self.repository.get_automation_job(job_id)
+        if current is None:
+            return None
+        await self._authorize_job(payload, current)
         job = await self.repository.update_automation_job(job_id, payload)
         if job is None:
             return None
@@ -235,6 +317,8 @@ class AutomationScheduler:
 
     async def resume_job(self, job_id: str) -> dict[str, Any] | None:
         """Resume a paused job (its trigger is armed again)."""
+        if self.emergency_stopped:
+            raise ValueError("Automation scheduler is stopped")
         job = await self.repository.update_automation_job(
             job_id, {"status": JobStatus.ACTIVE.value}
         )
@@ -265,57 +349,42 @@ class AutomationScheduler:
         """Cancel an in-flight run."""
         task = self._run_tasks.get(run_id)
         if task is not None and not task.done():
+            if task is asyncio.current_task():
+                return False
             task.cancel()
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                pass
-            self._run_tasks.pop(run_id, None)
-            await self.repository.update_automation_run(
-                run_id,
-                {
-                    "status": AutomationRunStatus.CANCELLED.value,
-                    "finished_at": utc_now(),
-                },
-            )
-            run = await self.repository.get_automation_run(run_id)
-            if run:
-                await self._emit_run_update(run)
-            return True
+            await asyncio.gather(task, return_exceptions=True)
 
         run = await self.repository.get_automation_run(run_id)
         if run is None:
             return False
-        if run.get("status") in {
-            AutomationRunStatus.QUEUED.value,
-            AutomationRunStatus.RUNNING.value,
-            AutomationRunStatus.WAITING_APPROVAL.value,
-        }:
-            session_id = str(run.get("session_id") or "")
-            if session_id:
-                agent_state = await self.repository.get_agent_state_for_session(session_id)
-                if agent_state is not None:
-                    try:
-                        await self.worker.orchestrator.cancel(agent_state.run_id)
-                    except KeyError:
-                        pass
-            await self.repository.update_automation_run(
-                run_id,
-                {
-                    "status": AutomationRunStatus.CANCELLED.value,
-                    "finished_at": utc_now(),
-                },
-            )
-            updated = await self.repository.get_automation_run(run_id)
-            if updated:
-                await self._emit_run_update(updated)
-            return True
-        return False
+        if run["status"] not in {"queued", "running", "waiting_approval"}:
+            return task is not None and run["status"] == "cancelled"
+        if run["session_id"]:
+            state = await self.repository.get_agent_state_for_session(run["session_id"])
+            if state is not None:
+                final = await self.worker.orchestrator.cancel(state.run_id)
+                return final.status.value == "CANCELLED" and not final.deferred
+        updated = await self.repository.update_automation_run(
+            run_id, {"status": "cancelled", "finished_at": utc_now()}
+        )
+        if updated:
+            await self._emit_run_update(updated)
+        return bool(updated)
 
     async def _start_run(
         self, job: dict[str, Any], *, attempt: int = 0
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
         """Start one run of a job in the background."""
+        async with self._dispatch_lock:
+            if self.emergency_stopped:
+                return None
+            if job.get("harness_task_id"):
+                for row in await self.repository.list_active_automation_runs():
+                    if row["job_id"] == job["id"]:
+                        return row
+            return await self._queue_run(job, attempt)
+
+    async def _queue_run(self, job: dict[str, Any], attempt: int) -> dict[str, Any]:
         model = AutomationJob.model_validate(job)
         run_id = new_id("arun")
         run = await self.repository.create_automation_run(
@@ -329,7 +398,8 @@ class AutomationScheduler:
                 "started_at": utc_now(),
             }
         )
-        await self._emit_run_update(run)
+        if not model.no_agent_gate_script:
+            await self._emit_run_update(run)
         task = asyncio.create_task(self._execute(model, run_id, attempt))
         self._run_tasks[run_id] = task
         task.add_done_callback(lambda _t: self._run_tasks.pop(run_id, None))
@@ -362,7 +432,14 @@ class AutomationScheduler:
             if failed_payload:
                 await self._emit_run_update(failed_payload)
             await asyncio.sleep(self.worker.retry_backoff_seconds * (attempt + 1))
-            return await self._execute(job, new_id("arun"), attempt + 1)
+            retry_id = new_id("arun")
+            task = asyncio.current_task()
+            if task is not None:
+                self._run_tasks[retry_id] = task
+            try:
+                return await self._execute(job, retry_id, attempt + 1)
+            finally:
+                self._run_tasks.pop(retry_id, None)
 
         payload = await self.repository.get_automation_run(record.id)
         if payload:
@@ -405,7 +482,7 @@ class AutomationScheduler:
 
     async def _arm(self, job: dict[str, Any]) -> None:
         """Arm the trigger of a job."""
-        if job.get("status") != JobStatus.ACTIVE.value:
+        if self.emergency_stopped or job.get("status") != JobStatus.ACTIVE.value:
             return
         trigger_type = str(job.get("trigger_type") or TriggerType.MANUAL.value)
         config = dict(job.get("trigger_config") or {})
@@ -473,7 +550,7 @@ class AutomationScheduler:
         job = await self.repository.get_automation_job(job_id)
         if job is None:
             return
-        if job.get("status") != JobStatus.ACTIVE.value:
+        if self.emergency_stopped or job.get("status") != JobStatus.ACTIVE.value:
             return
         await self._start_run(job)
 
@@ -557,7 +634,8 @@ class AutomationScheduler:
         scheduler = getattr(self.worker.orchestrator, "resource_scheduler", None)
         scheduler_status = scheduler.snapshot() if scheduler is not None else {}
         return {
-            "running": self._started,
+            "running": self._started and not self.emergency_stopped,
+            "emergency_stopped": self.emergency_stopped,
             "jobs": len(self._jobs),
             "active_runs": len(
                 [task for task in self._run_tasks.values() if not task.done()]

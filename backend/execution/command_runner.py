@@ -13,7 +13,10 @@ import logging
 import os
 import re
 import subprocess
-import sys
+import tempfile
+import threading
+from contextvars import ContextVar
+from functools import wraps
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -24,7 +27,6 @@ from backend.execution.win_job import (
     IS_WINDOWS,
     WindowsJobObject,
     default_child_env,
-    kernel32,
     resume,
     spawn_suspended,
     terminate_process,
@@ -46,6 +48,7 @@ ENV_ALLOWLIST: tuple[str, ...] = (
     "PATHEXT",
     "USERNAME",
     "USERPROFILE",
+    "GIT_CEILING_DIRECTORIES",
 )
 
 # Any override whose name looks secret is dropped unless explicitly allowed.
@@ -163,6 +166,29 @@ def truncate_output(
     return "".join(head) + notice + "".join(tail), True
 
 
+_cancel_event: ContextVar[threading.Event | None] = ContextVar("command_cancel", default=None)
+
+
+def cancellable_command(handler):
+    """Offload a synchronous command handler and signal its Job Object on cancellation."""
+    @wraps(handler)
+    async def invoke(*args, **kwargs):
+        stop = threading.Event()
+        token = _cancel_event.set(stop)
+        try:
+            task = asyncio.create_task(asyncio.to_thread(handler, *args, **kwargs))
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                stop.set()
+                await asyncio.gather(task, return_exceptions=True)
+                raise
+        finally:
+            _cancel_event.reset(token)
+
+    return invoke
+
+
 class CommandRunner:
     """Runs commands in the project working directory with hard safety limits."""
 
@@ -261,8 +287,7 @@ class CommandRunner:
         allow_secrets: bool = False,
     ) -> CommandResult:
         """Async wrapper — the blocking work runs in a worker thread."""
-        return await asyncio.to_thread(
-            self.run,
+        return await cancellable_command(self.run)(
             command,
             cwd=cwd,
             timeout=timeout,
@@ -283,13 +308,20 @@ class CommandRunner:
     ) -> tuple[str, str, int, bool]:
         stdout_path = log_path.with_suffix(".stdout")
         stderr_path = log_path.with_suffix(".stderr")
+        cancel = _cancel_event.get()
+        if cancel and cancel.is_set():
+            raise asyncio.CancelledError
         job = WindowsJobObject()
+        stdin_path = log_path.with_suffix(".stdin") if stdin_text else None
         spawned = None
         try:
+            if stdin_path:
+                stdin_path.write_bytes(stdin_text.encode("utf-8"))
             spawned = spawn_suspended(
                 argv,
                 cwd=workdir,
                 env=env,
+                stdin_path=stdin_path,
                 stdout_path=stdout_path,
                 stderr_path=stderr_path,
             )
@@ -301,9 +333,15 @@ class CommandRunner:
             resume(spawned)
             spawned.close_thread()
 
-            timeout_ms = max(1, int(limit * 1000))
-            exited = spawned.wait(timeout_ms)
-            timed_out = not exited
+            deadline = time.monotonic() + limit
+            while True:
+                remaining = max(1, int((deadline - time.monotonic()) * 1000))
+                if spawned.wait(min(remaining, 100) if cancel else remaining):
+                    timed_out = False
+                    break
+                if (cancel and cancel.is_set()) or time.monotonic() >= deadline:
+                    timed_out = True
+                    break
             if timed_out:
                 job.terminate()
                 spawned.wait(2000)
@@ -312,9 +350,12 @@ class CommandRunner:
                 exit_code = 124 if timed_out else 1
         finally:
             if spawned is not None:
+                spawned.close_thread()
                 spawned.close_process()
             # Closing the job handle kills any surviving descendants.
             job.close()
+            if stdin_path:
+                _remove_quietly(stdin_path)
 
         stdout = _read_text(stdout_path)
         stderr = _read_text(stderr_path)
@@ -409,13 +450,10 @@ def kill_process_tree(pid: int) -> bool:  # pragma: no cover - helper
     if not IS_WINDOWS:
         return False
     try:
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(pid)],
-            capture_output=True,
-            check=False,
-        )
-        return True
-    except OSError:
+        return capture_command(
+            ["taskkill", "/F", "/T", "/PID", str(pid)], timeout=10
+        ).returncode == 0
+    except (OSError, subprocess.SubprocessError):
         return False
 
 
@@ -433,5 +471,19 @@ __all__ = [
 ]
 
 
-if sys.platform == "win32":  # keep the import used on Windows only paths honest
-    _ = kernel32
+def capture_command(argv: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+    """Run a short internal probe without retaining project contents in command logs."""
+    runner = CommandRunner()
+    args = list(argv)
+    cwd = Path.cwd()
+    env = build_child_env()
+    if IS_WINDOWS:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            out, err, code, timed_out = runner._run_windows(
+                args, cwd, env, Path(directory) / "probe", timeout, ""
+            )
+    else:
+        out, err, code, timed_out = runner._run_posix(args, cwd, env, timeout, "")
+    if timed_out:
+        raise subprocess.TimeoutExpired(args, timeout, out, err)
+    return subprocess.CompletedProcess(args, code, out, err)

@@ -26,6 +26,7 @@ PACK_META = "meta"
 PACK_DESKTOP = "desktop"
 PACK_AUTOMATION = "automation"
 PACK_WEB = "web"
+PACK_RESEARCH = "research"
 
 #: The Phase 6 automation tools.
 AUTOMATION_TOOL_NAMES: tuple[str, ...] = (
@@ -188,6 +189,12 @@ PACK_DEFINITIONS: dict[str, CapabilityPack] = {
             "filesystem.move_file",
         ),
         keywords=("delete", "remove", "move", "rename"),
+    ),
+    PACK_RESEARCH: CapabilityPack(
+        name=PACK_RESEARCH,
+        description="EvidenceLens claim verification and source-backed research.",
+        tools=("research.verify_claim", "research.deep_brief"),
+        keywords=("verify claim", "primary source", "evidencelens", "deep research", "fact check"),
     ),
     PACK_WEB: CapabilityPack(
         name=PACK_WEB,
@@ -506,6 +513,7 @@ __all__ = [
     "PACK_MCP_PREFIX",
     "PACK_META",
     "PACK_WEB",
+    "PACK_RESEARCH",
     "CapabilityPack",
     "automation_pack",
     "classify_prompt",

@@ -14,6 +14,8 @@ import os
 import re
 import shutil
 import subprocess
+
+from backend.execution.command_runner import capture_command
 from pathlib import Path
 from typing import Any
 
@@ -642,15 +644,7 @@ def find_references(
             args.extend(["--ignore-file", str(aiignore)])
         args.append(str(target))
         try:
-            completed = subprocess.run(  # noqa: S603
-                args,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=60,
-                check=False,
-            )
+            completed = capture_command(args, timeout=60)
             for line in completed.stdout.splitlines():
                 if not line.strip():
                     continue

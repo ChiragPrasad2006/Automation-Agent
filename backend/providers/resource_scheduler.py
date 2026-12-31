@@ -18,7 +18,12 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import Any, Callable, Iterable
+from typing import Any, Callable
+from pathlib import Path
+
+import psutil
+
+from backend.config import ModelProfile
 
 logger = logging.getLogger(__name__)
 
@@ -84,11 +89,13 @@ class ResourceScheduler:
         cloud_slots: int = 4,
         vram_threshold_mb: int = 2048,
         free_vram_probe: Callable[[], int | None] | None = None,
+        free_ram_probe: Callable[[], int | None] | None = None,
     ) -> None:
         self.local_slots = max(1, int(local_slots))
         self.cloud_slots = max(1, int(cloud_slots))
         self.vram_threshold_mb = int(vram_threshold_mb)
         self._free_vram_probe = free_vram_probe
+        self._free_ram_probe = free_ram_probe or (lambda: psutil.virtual_memory().available // 2**20)
         self._waiters: list[_Waiter] = []
         self._sequence = 0
         self._local_active = 0
@@ -112,6 +119,31 @@ class ResourceScheduler:
             return int(value)
         except (TypeError, ValueError):
             return None
+
+    def free_ram_mb(self) -> int | None:
+        try:
+            return int(self._free_ram_probe())
+        except Exception as exc:
+            logger.debug("RAM probe failed: %s", exc)
+            return None
+
+    def require_capacity(self, profile: ModelProfile, *, resident: bool = False) -> None:
+        """Fail closed on unknown telemetry for explicitly memory-guarded profiles."""
+        if not (profile.min_free_ram_mb or profile.min_free_vram_mb):
+            return
+        ram, vram = self.free_ram_mb(), self.free_vram_mb()
+        # A loaded model already owns its weights. Keep operating headroom
+        # without charging the entire allocation again on each generation.
+        for name, free, minimum in (
+            ("RAM", ram, min(1024, profile.min_free_ram_mb) if resident else profile.min_free_ram_mb),
+            ("VRAM", vram, min(256, profile.min_free_vram_mb) if resident else profile.min_free_vram_mb),
+        ):
+            if minimum and (free is None or free < minimum):
+                raise ResourceDeferred(f"{profile.id}: {free} MB free {name}, need {minimum} MB")
+        if not resident and profile.no_mmap and profile.model_path and ram is not None and vram is not None:
+            model = Path(profile.model_path)
+            if model.is_file() and model.stat().st_size > (ram + vram - 1024) * 2**20:
+                raise ResourceDeferred(f"{profile.id}: GGUF plus headroom exceeds free RAM and VRAM")
 
     def _vram_allows(self, priority: Priority) -> tuple[bool, str]:
         """Whether a background request may take a local slot right now."""
@@ -169,6 +201,7 @@ class ResourceScheduler:
             "has_interactive_waiters": self.has_interactive_waiters(),
             "vram_threshold_mb": self.vram_threshold_mb,
             "free_vram_mb": self.free_vram_mb(),
+            "free_ram_mb": self.free_ram_mb(),
         }
 
     # ----------------------------------------------------------------- acquire
@@ -308,7 +341,8 @@ def build_free_vram_probe(vram: Any) -> Callable[[], int | None]:
             return None
         if not isinstance(snapshot, dict) or not snapshot.get("available"):
             return None
-        free = snapshot.get("free_mb")
+        gpus = snapshot.get("gpus") or []
+        free = (gpus[0] if gpus else snapshot).get("free_mb")
         try:
             return int(free)
         except (TypeError, ValueError):
@@ -325,5 +359,3 @@ __all__ = [
     "ResourceScheduler",
     "build_free_vram_probe",
 ]
-
-_ = Iterable

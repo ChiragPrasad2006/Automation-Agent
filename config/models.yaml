@@ -149,3 +149,33 @@ profiles:
   ctx_size: 98304
   kv_cache: q8_0/q8_0
   fallbacks: []
+- id: qwen35_35b_a3b_iq4xs
+  label: Qwen3.5 35B A3B IQ4_XS (RAM offload, 16K)
+  kind: llama
+  is_local: true
+  model_path_env: LOCAL_MOE_GGUF_PATH
+  server_path_env: LLAMA_SERVER_PATH
+  args: [-ngl, '99', --n-cpu-moe, '32', -t, '8', -ctk, q8_0, -ctv, q8_0,
+         -fa, 'on', -c, '16384', -ub, '2048', --jinja, --fit, 'off']
+  ctx_size: 16384
+  kv_cache: q8_0/q8_0
+  no_mmap: true
+  enable_thinking: false
+  min_free_ram_mb: 11500
+  min_free_vram_mb: 5500
+  fallback_profile_id: qwen35_9b_q8_86k
+- id: glm47_flash_iq4xs
+  label: GLM 4.7 Flash IQ4_XS (RAM offload, 16K)
+  kind: llama
+  is_local: true
+  model_path_env: LOCAL_GLM_GGUF_PATH
+  server_path_env: LLAMA_SERVER_PATH
+  args: [-ngl, '99', --n-cpu-moe, '32', -t, '8', -ctk, q8_0, -ctv, q8_0,
+         -fa, 'on', -c, '16384', -ub, '2048', --jinja, --fit, 'off']
+  ctx_size: 16384
+  kv_cache: q8_0/q8_0
+  no_mmap: true
+  enable_thinking: false
+  min_free_ram_mb: 11500
+  min_free_vram_mb: 5500
+  fallback_profile_id: qwen35_9b_q8_86k

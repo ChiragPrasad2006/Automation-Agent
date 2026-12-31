@@ -24,6 +24,7 @@ from typing import Iterable, Iterator, Sequence
 SKIP_DIRECTORIES: frozenset[str] = frozenset(
     {
         ".git",
+        ".agent_harness",
         ".hg",
         ".svn",
         ".venv",
@@ -205,27 +206,13 @@ class WorkspaceGuard:
         lowered = raw.lower()
         if "%2e" in lowered or "%2f" in lowered or "%5c" in lowered:
             raise WorkspaceError(f"Encoded path separators are not allowed: {raw!r}")
-        if re.match(r"^[A-Za-z]:", raw):
-            # Absolute Windows path: only allowed when inside the root.
-            candidate = Path(raw)
-            if not self._is_within(candidate.resolve(strict=False)):
-                raise WorkspaceError(f"Path is outside the workspace: {raw!r}")
-            resolved = candidate.resolve(strict=False)
-            if not self._is_within(resolved):
-                raise WorkspaceError(f"Path escapes the workspace: {raw!r}")
-            if not self._is_within(self._resolve_parents(candidate)):
-                raise WorkspaceError(f"Symlink escapes the workspace: {raw!r}")
-            if must_exist and not resolved.exists():
-                raise WorkspaceError(f"Path does not exist: {raw!r}")
-            return resolved
-
-        # Normalise separators and reject traversal components explicitly.
         normalized = raw.replace("\\", "/")
         parts = [part for part in normalized.split("/") if part not in ("", ".")]
-        if any(part == ".." for part in parts):
+        if ".." in parts:
             raise WorkspaceError(f"Path traversal is not allowed: {raw!r}")
-
-        candidate = (self.root / Path(*parts)) if parts else self.root
+        if re.match(r"^[a-zA-Z]:", raw) and not Path(raw).is_absolute():
+            raise WorkspaceError(f"Drive-relative paths are not allowed: {raw!r}")
+        candidate = Path(raw) if Path(raw).is_absolute() else self.root.joinpath(*parts)
         resolved = candidate.resolve(strict=False)
 
         if not self._is_within(resolved):
@@ -236,6 +223,9 @@ class WorkspaceGuard:
         if not self._is_within(self._resolve_parents(candidate)):
             raise WorkspaceError(f"Symlink escapes the workspace: {raw!r}")
 
+        for part in resolved.relative_to(self.root).parts:
+            if part.split(":", 1)[0].rstrip(" .").casefold() in {".git", ".agent_harness"}:
+                raise WorkspaceError("Git and harness state are reserved for the operator")
         if must_exist and not resolved.exists():
             raise WorkspaceError(f"Path does not exist: {raw!r}")
         if not allow_missing and not resolved.exists():

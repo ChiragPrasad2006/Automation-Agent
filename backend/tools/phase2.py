@@ -48,6 +48,7 @@ from backend.tools.git_tools import (
 )
 from backend.tools.packs import PACK_CORE, PACK_EXECUTION, PACK_FILE_OPS, PACK_GIT
 from backend.tools.registry import TIER_APPROVAL, TIER_AUTO, ToolRegistry
+from backend.execution.command_runner import cancellable_command
 from backend.tools.terminal_tools import (
     ExecuteArgs,
     ReadOutputChunkArgs,
@@ -271,10 +272,10 @@ def register_phase2_tools(registry: ToolRegistry) -> ToolRegistry:
             "output is stored as an artifact."
         ),
         args_model=ExecuteArgs,
-        handler=execute_command,
+        handler=cancellable_command(execute_command),
         tier=TIER_APPROVAL,
         permission_tier=TIER_EXECUTE,
-        preview=preview_execute_command,
+        preview=cancellable_command(preview_execute_command),
         tags=["terminal", "execute"],
         pack=PACK_EXECUTION,
     )
@@ -285,10 +286,10 @@ def register_phase2_tools(registry: ToolRegistry) -> ToolRegistry:
             "resolved absolute python.exe."
         ),
         args_model=RunScriptArgs,
-        handler=run_script,
+        handler=cancellable_command(run_script),
         tier=TIER_APPROVAL,
         permission_tier=TIER_EXECUTE,
-        preview=preview_run_script,
+        preview=cancellable_command(preview_run_script),
         tags=["python", "execute"],
         pack=PACK_EXECUTION,
     )
@@ -299,10 +300,10 @@ def register_phase2_tools(registry: ToolRegistry) -> ToolRegistry:
             "interpreter. Returns a pass/fail summary plus the truncated output."
         ),
         args_model=RunTestsArgs,
-        handler=run_tests,
+        handler=cancellable_command(run_tests),
         tier=TIER_APPROVAL,
         permission_tier=TIER_EXECUTE,
-        preview=preview_run_tests,
+        preview=cancellable_command(preview_run_tests),
         tags=["tests", "execute"],
         pack=PACK_EXECUTION,
     )

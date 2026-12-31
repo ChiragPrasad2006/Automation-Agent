@@ -11,6 +11,8 @@ from __future__ import annotations
 import logging
 import re
 import subprocess
+
+from backend.execution.command_runner import capture_command
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
@@ -100,15 +102,7 @@ class GitManager:
     def _git(self, *args: str) -> subprocess.CompletedProcess[str]:
         command = ["git", "-C", str(self.root), *args]
         try:
-            completed = subprocess.run(  # noqa: S603
-                command,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=self.timeout,
-                check=False,
-            )
+            completed = capture_command(command, timeout=self.timeout)
         except FileNotFoundError as exc:
             raise GitError("git executable not found on PATH") from exc
         except subprocess.SubprocessError as exc:
@@ -130,15 +124,7 @@ class GitManager:
         """Run a git command inside another directory (a worktree)."""
         command = ["git", "-C", str(Path(directory)), *args]
         try:
-            completed = subprocess.run(  # noqa: S603
-                command,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=self.timeout,
-                check=False,
-            )
+            completed = capture_command(command, timeout=self.timeout)
         except FileNotFoundError as exc:
             raise GitError("git executable not found on PATH") from exc
         except subprocess.SubprocessError as exc:
@@ -175,15 +161,7 @@ class GitManager:
             path,
         ]
         try:
-            completed = subprocess.run(  # noqa: S603
-                command,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=self.timeout,
-                check=False,
-            )
+            completed = capture_command(command, timeout=self.timeout)
         except (FileNotFoundError, subprocess.SubprocessError):
             return ""
         if completed.returncode not in (0, 1):

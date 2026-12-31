@@ -40,6 +40,9 @@ import asyncio
 import json
 import logging
 import os
+import sys
+import uuid
+from pathlib import Path
 from contextlib import AsyncExitStack
 from typing import Any, Mapping
 
@@ -51,8 +54,6 @@ from backend.execution.command_runner import (
 from backend.execution.win_job import (
     IS_WINDOWS,
     WindowsJobObject,
-    assign_process_to_job,
-    list_child_pids,
 )
 from backend.mcp.models import (
     McpServerConfig,
@@ -440,44 +441,22 @@ class McpClient:
             )
 
         env = build_scrubbed_env(self.config, environ=self._environ)
-        params = StdioServerParameters(
-            command=self.config.command,
-            args=list(self.config.args),
-            env=env,
-        )
-
+        command, args = self.config.command, list(self.config.args)
         if IS_WINDOWS:
-            # The SDK already attaches the child to its own Job Object on
-            # Windows.  We additionally keep a Job Object of our own so the
-            # tree is terminated even when the SDK transport is torn down
-            # abruptly (backend crash, task cancellation).
-            job = WindowsJobObject()
-            self._job = job
+            # The SDK does not expose the PID. A trusted launcher joins only
+            # this connection's job before starting the configured command.
+            job_name = "LocalAgentMcp_" + uuid.uuid4().hex
+            self._job = WindowsJobObject(job_name)
+            launcher = Path(__file__).with_name("stdio_launcher.py")
+            args = ["-I", "-S", str(launcher), job_name, command, *args]
+            command = sys.executable
+        params = StdioServerParameters(command=command, args=args, env=env)
 
         read_stream, write_stream = await stack.enter_async_context(
             stdio_client(params)
         )
         self._read_stream = read_stream
         self._write_stream = write_stream
-
-        if IS_WINDOWS and self._job is not None:
-            self._attach_children_to_job()
-
-    def _attach_children_to_job(self) -> None:
-        """Attach the spawned MCP server (and its children) to our Job Object.
-
-        The SDK spawns the child itself, so the PID is discovered with the
-        ToolHelp snapshot API.  Failure is not fatal: the SDK keeps its own
-        Job Object as a second line of defence.
-        """
-        job = self._job
-        if job is None:
-            return
-        try:
-            for pid in list_child_pids(os.getpid()):
-                assign_process_to_job(job, pid)
-        except Exception as exc:  # noqa: BLE001 - the job object is best effort
-            logger.debug("MCP job-object attach skipped: %s", exc)
 
     async def _open_http(self, stack: AsyncExitStack) -> None:
         from mcp.client.streamable_http import streamable_http_client

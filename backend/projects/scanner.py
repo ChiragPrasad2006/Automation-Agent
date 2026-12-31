@@ -283,30 +283,15 @@ def _detect_git(root: Path) -> tuple[bool, str, bool, str]:
         dirty = True  # refined below by comparing the work tree
     try:
         import subprocess
+        from backend.execution.command_runner import capture_command
 
-        completed = subprocess.run(  # noqa: S603
-            ["git", "-C", str(root), "status", "--porcelain"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
-            check=False,
-        )
+        completed = capture_command(["git", "-C", str(root), "status", "--porcelain"], timeout=15)
         if completed.returncode == 0:
             lines = [line for line in completed.stdout.splitlines() if line.strip()]
             dirty = bool(lines)
             summary = f"{len(lines)} changed file(s)"
             if not branch:
-                branch_out = subprocess.run(  # noqa: S603
-                    ["git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD"],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=15,
-                    check=False,
-                )
+                branch_out = capture_command(["git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD"], timeout=15)
                 if branch_out.returncode == 0:
                     branch = branch_out.stdout.strip()
     except (OSError, subprocess.SubprocessError):

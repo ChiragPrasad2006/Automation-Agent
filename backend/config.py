@@ -42,6 +42,11 @@ class ModelProfile(BaseModel):
     args: list[str] = Field(default_factory=list)
     ctx_size: int | None = None
     kv_cache: str | None = None
+    no_mmap: bool = False
+    enable_thinking: bool | None = None
+    min_free_ram_mb: int = Field(default=0, ge=0)
+    min_free_vram_mb: int = Field(default=0, ge=0)
+    fallback_profile_id: str = ""
     fallbacks: list[str] = Field(default_factory=list)
 
     @property
@@ -149,6 +154,20 @@ class Settings(BaseSettings):
         default=2048, validation_alias="AGENT_BACKGROUND_VRAM_THRESHOLD_MB"
     )
 
+    discord_enabled: bool = Field(default=False, validation_alias="AGENT_DISCORD_ENABLED")
+    research_agent_path: str = Field(default="", validation_alias="RESEARCH_AGENT_PATH", repr=False)
+    research_agent_python: str = Field(default="", validation_alias="RESEARCH_AGENT_PYTHON", repr=False)
+    discord_bot_token: str = Field(default="", validation_alias="DISCORD_BOT_TOKEN", repr=False)
+    allowed_discord_user_id: str = Field(default="", validation_alias="ALLOWED_DISCORD_USER_ID", repr=False)
+    allowed_discord_guild_id: str = Field(default="", validation_alias="ALLOWED_DISCORD_GUILD_ID", repr=False)
+    discord_reports_channel_id: str = Field(default="", validation_alias="DISCORD_REPORTS_CHANNEL_ID", repr=False)
+    discord_approvals_channel_id: str = Field(default="", validation_alias="DISCORD_APPROVALS_CHANNEL_ID", repr=False)
+    local_moe_gguf_path: str = Field(default="", validation_alias="LOCAL_MOE_GGUF_PATH", repr=False)
+    local_glm_gguf_path: str = Field(default="", validation_alias="LOCAL_GLM_GGUF_PATH", repr=False)
+    openrouter_api_key: str = Field(default="", validation_alias="OPENROUTER_API_KEY", repr=False)
+    exa_api_key: str = Field(default="", validation_alias="EXA_API_KEY", repr=False)
+    tavily_api_key: str = Field(default="", validation_alias="TAVILY_API_KEY", repr=False)
+
     def resolved_db_path(self) -> Path:
         path = self.db_path
         if not path.is_absolute():
@@ -184,6 +203,9 @@ def _resolve(path_value: str) -> str:
 
 
 _ENV_SETTING_MAP: dict[str, str] = {
+    "LOCAL_GGUF_PATH": "local_gguf_path",
+    "LOCAL_MOE_GGUF_PATH": "local_moe_gguf_path",
+    "LOCAL_GLM_GGUF_PATH": "local_glm_gguf_path",
     "DSH_API_BASE_URL": "dsh_api_base_url",
     "DSH_API_KEY": "dsh_api_key",
     "DSH_MODEL": "dsh_model",
@@ -236,10 +258,10 @@ def load_profiles(settings: Settings) -> dict[str, ModelProfile]:
         model = str(entry.get("model") or "")
 
         if kind is ProfileKind.LLAMA:
-            model_path = _resolve(
-                _env(str(entry.get("model_path_env") or "LOCAL_GGUF_PATH"))
-                or settings.local_gguf_path
-            )
+            path_env = str(entry.get("model_path_env") or "LOCAL_GGUF_PATH")
+            model_path = _resolve(_env(path_env) or _setting_for_env(settings, path_env))
+            if model_path.startswith("[") and model_path.endswith("]"):
+                model_path = ""
             server_path = _resolve(
                 _env(str(entry.get("server_path_env") or "LLAMA_SERVER_PATH"))
                 or settings.llama_server_path
@@ -306,6 +328,11 @@ def load_profiles(settings: Settings) -> dict[str, ModelProfile]:
             args=[str(a) for a in (entry.get("args") or [])],
             ctx_size=entry.get("ctx_size"),
             kv_cache=entry.get("kv_cache"),
+            no_mmap=entry.get("no_mmap", False),
+            enable_thinking=entry.get("enable_thinking"),
+            min_free_ram_mb=entry.get("min_free_ram_mb", 0),
+            min_free_vram_mb=entry.get("min_free_vram_mb", 0),
+            fallback_profile_id=entry.get("fallback_profile_id", ""),
             fallbacks=[str(f) for f in (entry.get("fallbacks") or [])],
         )
     return profiles

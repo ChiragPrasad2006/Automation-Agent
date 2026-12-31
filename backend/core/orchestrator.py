@@ -17,11 +17,13 @@ from backend.core.context_builder import (
     DEFAULT_CONTEXT_LENGTH,
     ContextBuilder,
     estimate_messages_tokens,
+    estimate_tool_schema_tokens,
     estimate_tokens,
 )
 from backend.core.events import EventBus, EventType, make_event
 from backend.core.state import (
     AgentState,
+    AutomationContext,
     ChatMessage,
     PendingApproval,
     RunStatus,
@@ -203,6 +205,15 @@ class Orchestrator:
         summary is pinned once per session so the KV-cache prefix stays
         byte-identical across tool-loop steps.
         """
+        automation = state.automation
+        if automation is not None:
+            policy = PermissionPolicy.from_dict(automation.policy)
+            if automation.allowed_tools is not None:
+                # A tool can appear during an approval pause, e.g. via MCP discovery.
+                policy.denied.update(set(self.registry.names()).difference(automation.allowed_tools))
+            self.set_session_policy(state.session_id, policy)
+            self.set_session_root(state.session_id, automation.root)
+            self._run_priorities[state.run_id] = Priority(automation.priority)
         session = await self.repository.get_session(state.session_id)
         project_id = (session or {}).get("project_id") or ""
         project = await self.repository.get_project(project_id) if project_id else None
@@ -227,15 +238,19 @@ class Orchestrator:
         settings = dict(project.get("settings") or {})
         overrides = dict(project.get("permissions") or {})
         policy = PermissionManager(project_overrides=overrides).resolve()
-        # Phase 6 — a background session may carry a stricter policy.
-        policy = self._session_policies.get(state.session_id, policy)
+        # Project revocations apply even to a previously paused job.
+        job_policy = self._session_policies.get(state.session_id)
+        if job_policy is not None:
+            job_policy.denied.update(policy.denied)
+            policy = job_policy
         resolved_python = str(settings.get("python_interpreter") or "")
 
         summary = self._pin_project_summary(state.session_id, project)
 
         # Phase 6 — a background session runs inside a git worktree.
-        project_root = self._session_roots.get(state.session_id) or str(
-            project.get("root") or ""
+        project_root = (
+            state.automation.root if state.automation is not None
+            else self._session_roots.get(state.session_id) or str(project.get("root") or "")
         )
 
         return build_context(
@@ -270,6 +285,8 @@ class Orchestrator:
         summary = self._pinned_project.get(session_id)
         if summary is None:
             summary = self._static_project_summary(project)
+            if session_id in self._session_roots:
+                summary["root"] = self._session_roots[session_id]
             self._pinned_project[session_id] = summary
         return summary
 
@@ -469,6 +486,18 @@ class Orchestrator:
             session.get("dynamic_discovery_enabled", self.dynamic_discovery_enabled)
         )
         project_root = await self._session_project_root(session_id)
+        policy = self._session_policies.get(session_id)
+        automation = None
+        if policy is not None:
+            project_root = self._session_roots.get(session_id, project_root)
+            project_id = session.get("project_id")
+            if project_id:
+                project = await self.repository.get_project(project_id)
+                overrides = (project or {}).get("permissions") or {}
+                policy.denied.update(PermissionManager(project_overrides=overrides).resolve().denied)
+            automation = AutomationContext(
+                policy=policy.to_dict(), root=project_root, priority=int(priority)
+            )
         self._pin_skills(session_id, loaded_skills, project_root)
 
         prior = self._sanitize_history(await self.repository.list_chat_messages(session_id))
@@ -482,6 +511,7 @@ class Orchestrator:
             loaded_skills=loaded_skills,
             dynamic_discovery_enabled=dynamic_discovery,
             workflow_mode=str(workflow_mode or "single"),
+            automation=automation,
         )
         if run_id:
             state.run_id = run_id
@@ -584,16 +614,10 @@ class Orchestrator:
             await self.emit(state, EventType.RUN_COMPLETED, {"status": state.status.value})
             return state
         except ResourceDeferred as exc:
-            state.status = RunStatus.CANCELLED
-            state.error = exc.reason
-            state.touch()
-            await self.repository.save_agent_state(state)
+            await self._mark_deferred(state, exc)
             raise
         except asyncio.CancelledError:
-            state.status = RunStatus.CANCELLED
-            state.touch()
-            await self.repository.save_agent_state(state)
-            await self.emit(state, EventType.RUN_CANCELLED, {"status": state.status.value})
+            await self._mark_cancelled(state)
             raise
         except Exception as exc:  # noqa: BLE001 - surfaced to the client as run.failed
             logger.exception("Run %s failed", state.run_id)
@@ -696,13 +720,29 @@ class Orchestrator:
         metadata = self._pinned_metadata(state)
         skills = await self._ensure_pinned_skills(state)
         tools: list[ToolSchema] = self._active_tool_schemas(state, context)
+        window = self._context_length(state.profile_id)
+        if state.context_limit:
+            window = min(window, state.context_limit)
         messages = self.context_builder.build(
             history,
             metadata,
             skills=skills,
-            context_length=self._context_length(state.profile_id),
+            context_length=window,
         )
         request = ChatRequest(messages=messages, tools=tools)
+        if state.context_limit or window == 16384:
+            # Reserve response space even when a recent tool produced a large payload.
+            budget = window - estimate_tool_schema_tokens(tools) - request.max_tokens - 256
+            for index, message in enumerate(messages):
+                if estimate_messages_tokens(messages) <= budget:
+                    break
+                if message.role == "tool" and len(message.content) > 256:
+                    messages[index] = message.model_copy(update={
+                        "content": '{"untrusted_external_data":true,"truncated":true}'
+                    })
+            if estimate_messages_tokens(messages) > budget:
+                raise ValueError("The pinned prompt and task exceed the available context window")
+            request.messages = messages
 
         text_parts: list[str] = []
         tool_calls: list[ToolCall] = []
@@ -1000,6 +1040,10 @@ class Orchestrator:
         """Create a shadow checkpoint before the first mutating tool of a run."""
         if not context.has_project:
             return
+        if state.automation and state.automation.root != await self._session_project_root(state.session_id):
+            # A detached workspace has its own baseline. Never offer its commit
+            # as a rollback target on the operator's original project.
+            return
         if state.run_id in self._checkpointed_runs:
             return
         existing = await self.repository.find_checkpoint_for_run(state.run_id)
@@ -1057,6 +1101,8 @@ class Orchestrator:
         await self._maybe_create_checkpoint(state, call, context)
         try:
             result = await self.registry.execute(call.name, call.arguments, context=context)
+        except ResourceDeferred:
+            raise
         except Exception as exc:  # noqa: BLE001 - reported to the model as a tool error
             payload = {"error": str(exc)}
             await self._record_tool_result(state, call, payload, status="error")
@@ -1227,67 +1273,75 @@ class Orchestrator:
             return state
         return None
 
-    async def approve(self, run_id: str) -> AgentState:
-        """Approve the pending tool call and resume the run."""
+    async def approve(self, run_id: str, *, expected_tool_call_id: str | None = None) -> AgentState:
+        return await self._resume(run_id, approve=True, expected_tool_call_id=expected_tool_call_id)
+
+    async def reject(
+        self, run_id: str, reason: str = "", *, expected_tool_call_id: str | None = None
+    ) -> AgentState:
+        return await self._resume(
+            run_id, approve=False, reason=reason, expected_tool_call_id=expected_tool_call_id
+        )
+
+    async def _resume(
+        self, run_id: str, *, approve: bool, expected_tool_call_id: str | None, reason: str = ""
+    ) -> AgentState:
         async with self._lock_for(run_id):
             state = await self.repository.load_agent_state(run_id)
             if state is None:
                 raise KeyError(f"Unknown run: {run_id}")
-            if state.status is not RunStatus.WAITING_APPROVAL or state.pending_approval is None:
-                raise ValueError(f"Run {run_id} is not waiting for approval")
-
             pending = state.pending_approval
+            if state.status is not RunStatus.WAITING_APPROVAL or pending is None:
+                raise ValueError(f"Run {run_id} is not waiting for approval")
+            if expected_tool_call_id is not None and pending.tool_call.id != expected_tool_call_id:
+                raise ValueError("The pending tool call has changed")
+            if state.automation is None and self.automation_worker is not None:
+                await self.automation_worker.restore_legacy_context(state)
+            if state.automation is not None:
+                self._run_priorities[run_id] = Priority(state.automation.priority)
+            elif self.run_priority(run_id) not in BACKGROUND_PRIORITIES:
+                self._run_priorities[run_id] = Priority.P2_ACTIVE_APPROVED
+
+            task = asyncio.current_task()
+            if task is not None:
+                self._tasks[run_id] = task
             state.pending_approval = None
             state.status = RunStatus.RUNNING
             state.touch()
-            current_priority = self._run_priorities.get(run_id, Priority.P1_INTERACTIVE)
-            if current_priority not in BACKGROUND_PRIORITIES:
-                self._run_priorities[run_id] = Priority.P2_ACTIVE_APPROVED
-            await self.repository.save_agent_state(state)
-            await self.emit(state, EventType.RUN_RESUMED, {"decision": "approve"})
-
-            context = await self.build_execution_context(state)
-            await self._execute_tool(state, pending.tool_call, context=context)
-            await self.repository.save_agent_state(state)
-            paused_or_stopped = await self._resume_remaining_tools(state)
-            if paused_or_stopped is not None:
-                await self._sync_background_run(paused_or_stopped)
-                return paused_or_stopped
-            final = await self.run(state)
-            await self._sync_background_run(final)
-            return final
-
-    async def reject(self, run_id: str, reason: str = "") -> AgentState:
-        """Reject the pending tool call, record it and resume the run."""
-        async with self._lock_for(run_id):
-            state = await self.repository.load_agent_state(run_id)
-            if state is None:
-                raise KeyError(f"Unknown run: {run_id}")
-            if state.status is not RunStatus.WAITING_APPROVAL or state.pending_approval is None:
-                raise ValueError(f"Run {run_id} is not waiting for approval")
-
-            pending = state.pending_approval
-            state.pending_approval = None
-            state.status = RunStatus.RUNNING
-            state.touch()
-            current_priority = self._run_priorities.get(run_id, Priority.P1_INTERACTIVE)
-            if current_priority not in BACKGROUND_PRIORITIES:
-                self._run_priorities[run_id] = Priority.P2_ACTIVE_APPROVED
-            await self.repository.save_agent_state(state)
-            await self.emit(state, EventType.RUN_RESUMED, {"decision": "reject"})
-
-            payload = {"rejected": True, "tool_name": pending.tool_call.name}
-            if reason:
-                payload["reason"] = reason
-            await self._record_tool_result(state, pending.tool_call, payload, status="rejected")
-            await self.repository.save_agent_state(state)
-            paused_or_stopped = await self._resume_remaining_tools(state)
-            if paused_or_stopped is not None:
-                await self._sync_background_run(paused_or_stopped)
-                return paused_or_stopped
-            final = await self.run(state)
-            await self._sync_background_run(final)
-            return final
+            try:
+                await self.repository.save_agent_state(state)
+                await self.emit(state, EventType.RUN_RESUMED, {"decision": "approve" if approve else "reject"})
+                if approve:
+                    context = await self.build_execution_context(state)
+                    if context.policy.is_denied(pending.tool_call.name):
+                        raise ValueError("The pending tool is denied by policy")
+                    await self._execute_tool(state, pending.tool_call, context=context)
+                else:
+                    payload = {"rejected": True, "tool_name": pending.tool_call.name}
+                    if reason:
+                        payload["reason"] = reason
+                    await self._record_tool_result(state, pending.tool_call, payload, status="rejected")
+                await self.repository.save_agent_state(state)
+                stopped = await self._resume_remaining_tools(state)
+                return stopped or await self.run(state)
+            except ResourceDeferred as exc:
+                if not state.deferred:
+                    await self._mark_deferred(state, exc)
+                return state
+            except asyncio.CancelledError:
+                if state.status is not RunStatus.CANCELLED:
+                    await self._mark_cancelled(state)
+                raise
+            except Exception as exc:
+                state.status = RunStatus.FAILED
+                state.error = str(exc)
+                state.touch()
+                await self.repository.save_agent_state(state)
+                await self.emit(state, EventType.RUN_FAILED, {"error": state.error, "status": state.status.value})
+                return state
+            finally:
+                self._tasks.pop(run_id, None)
+                await self._sync_background_run(state)
 
     async def _sync_background_run(self, state: AgentState) -> None:
         """Tell the automation worker that a paused background run resumed.
@@ -1310,32 +1364,38 @@ class Orchestrator:
 
     async def cancel(self, run_id: str) -> AgentState:
         """Cancel a run that is in flight or waiting for approval."""
-        state = await self.repository.load_agent_state(run_id)
-        if state is None:
-            raise KeyError(f"Unknown run: {run_id}")
-        if state.status in {RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED}:
-            return state
         task = self._tasks.get(run_id)
+        if task is asyncio.current_task():
+            raise ValueError("A run cannot cancel itself")
         if task and not task.done():
             task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-            loaded = await self.repository.load_agent_state(run_id)
-            if loaded is not None:
-                await self._sync_background_run(loaded)
-            return loaded or state
+            await asyncio.gather(task, return_exceptions=True)
+        async with self._lock_for(run_id):
+            state = await self.repository.load_agent_state(run_id)
+            if state is None:
+                raise KeyError(f"Unknown run: {run_id}")
+            if state.status not in {RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED}:
+                await self._mark_cancelled(state)
+            await self._sync_background_run(state)
+            return state
+
+    async def _mark_deferred(self, state: AgentState, exc: ResourceDeferred) -> None:
+        state.status = RunStatus.CANCELLED
+        state.pending_approval = None
+        state.pending_tool_calls = []
+        state.deferred = True
+        state.error = exc.reason
+        state.touch()
+        await self.repository.save_agent_state(state)
+
+    async def _mark_cancelled(self, state: AgentState) -> None:
         state.pending_approval = None
         state.pending_tool_calls = []
         state.status = RunStatus.CANCELLED
         state.touch()
         await self.repository.save_agent_state(state)
-        await self._sync_background_run(state)
         await self.emit(state, EventType.RUN_CANCELLED, {"status": state.status.value})
-        return state
 
-    # ------------------------------------------------------- session discovery
     async def enable_pack(self, session_id: str, pack_name: str) -> dict[str, Any]:
         """Enable a capability pack for a session (sticky)."""
         pack = get_pack(pack_name)
@@ -1482,5 +1542,10 @@ class Orchestrator:
         """Run the loop as a background task so the HTTP request returns fast."""
         task = asyncio.create_task(self.run(state))
         self._tasks[state.run_id] = task
-        task.add_done_callback(lambda _t: self._tasks.pop(state.run_id, None))
+
+        def remove_task(finished: asyncio.Task[AgentState]) -> None:
+            if self._tasks.get(state.run_id) is finished:
+                self._tasks.pop(state.run_id, None)
+
+        task.add_done_callback(remove_task)
         return task

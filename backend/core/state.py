@@ -83,6 +83,17 @@ class PendingApproval(BaseModel):
     mcp_tool_name: str | None = None
 
 
+class AutomationContext(BaseModel):
+    """Execution restrictions captured before a scheduled run starts."""
+
+    policy: dict[str, Any]
+    root: str
+    priority: int
+    harness_task_id: str = ""
+    harness_run_all: bool = False
+    allowed_tools: list[str] | None = None
+
+
 class AgentState(BaseModel):
     """Serializable, SQLite-persisted state machine."""
 
@@ -92,12 +103,15 @@ class AgentState(BaseModel):
     status: RunStatus = RunStatus.IDLE
     step: int = 0
     max_steps: int = 10
+    context_limit: int = Field(default=0, ge=0)
     messages: list[ChatMessage] = Field(default_factory=list)
     steps: list[StepRecord] = Field(default_factory=list)
     pending_approval: PendingApproval | None = None
     pending_tool_calls: list[ToolCall] = Field(default_factory=list)
     tool_call_counts: dict[str, int] = Field(default_factory=dict)
     error: str | None = None
+    automation: AutomationContext | None = None
+    deferred: bool = False
     # Phase 3 additions ------------------------------------------------
     # Session-sticky tool discovery.  Both lists are plain JSON arrays so
     # the whole state keeps round-tripping through SQLite unchanged.

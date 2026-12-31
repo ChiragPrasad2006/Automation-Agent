@@ -314,7 +314,27 @@ class Repository:
                 "UPDATE runs SET status = ?, updated_at = ? WHERE id = ?",
                 (state.status.value, now, state.run_id),
             )
+            if state.automation is not None and state.status is RunStatus.RUNNING:
+                await conn.execute(
+                    "UPDATE automation_runs SET status = 'running', finished_at = '', updated_at = ?"
+                    " WHERE session_id = ? AND status = 'waiting_approval'",
+                    (now, state.session_id),
+                )
             await conn.commit()
+
+    async def active_agents(self, status: RunStatus | None = None) -> list[dict[str, Any]]:
+        """Include paused sessions after a daemon restart without returning their histories."""
+        wanted = [status.value] if status else [RunStatus.RUNNING.value, RunStatus.WAITING_APPROVAL.value]
+        async with self._session() as conn:
+            cursor = await conn.execute(
+                "SELECT run_id, session_id, status, updated_at, "
+                "json_extract(state_json, '$.pending_approval') AS pending "
+                "FROM agent_states WHERE status IN (" + ",".join("?" for _ in wanted) + ") "
+                "ORDER BY updated_at, run_id",
+                wanted,
+            )
+            rows = await cursor.fetchall()
+        return [{**dict(row), "pending": json.loads(row["pending"] or "null")} for row in rows]
 
     async def load_agent_state(self, run_id: str) -> AgentState | None:
         async with self._session() as conn:
@@ -748,8 +768,10 @@ class Repository:
             await conn.execute(
                 "INSERT INTO automation_jobs (id, name, project_id, prompt, profile_id,"
                 " trigger_type, trigger_config_json, status, permissions_json,"
-                " timeout_minutes, max_retries, last_run_at, created_at, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " timeout_minutes, max_retries, last_run_at, created_at, updated_at,"
+                " no_agent, no_agent_gate_script, gate_sha256, allow_memory,"
+                " expected_interval_minutes, last_heartbeat_at, harness_task_id)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     job_id,
                     str(payload.get("name") or ""),
@@ -765,6 +787,13 @@ class Repository:
                     str(payload.get("last_run_at") or ""),
                     now,
                     now,
+                    int(payload.get("no_agent") is True),
+                    str(payload.get("no_agent_gate_script") or ""),
+                    str(payload.get("gate_sha256") or ""),
+                    int(payload.get("allow_memory") is True),
+                    float(payload.get("expected_interval_minutes") or 0),
+                    str(payload.get("last_heartbeat_at") or ""),
+                    str(payload.get("harness_task_id") or ""),
                 ),
             )
             await conn.commit()
@@ -812,8 +841,14 @@ class Repository:
             columns["timeout_minutes"] = int(payload["timeout_minutes"])
         if payload.get("max_retries") is not None:
             columns["max_retries"] = int(payload["max_retries"])
-        if payload.get("last_run_at") is not None:
-            columns["last_run_at"] = str(payload["last_run_at"])
+        for key in ("last_run_at", "last_heartbeat_at", "no_agent_gate_script", "gate_sha256", "harness_task_id"):
+            if payload.get(key) is not None:
+                columns[key] = str(payload[key])
+        for key in ("no_agent", "allow_memory"):
+            if payload.get(key) is not None:
+                columns[key] = int(payload[key] is True)
+        if payload.get("expected_interval_minutes") is not None:
+            columns["expected_interval_minutes"] = float(payload["expected_interval_minutes"])
         if not columns:
             return await self.get_automation_job(job_id)
         assignments = ", ".join(f"{key} = ?" for key in columns)
@@ -849,7 +884,16 @@ class Repository:
             item.pop("trigger_config_json", "{}") or "{}"
         )
         item["permissions"] = json.loads(item.pop("permissions_json", "{}") or "{}")
+        item["no_agent"] = bool(item["no_agent"])
+        item["allow_memory"] = bool(item["allow_memory"])
         return item
+
+    async def list_active_automation_runs(self) -> list[dict[str, Any]]:
+        async with self._session() as conn:
+            cursor = await conn.execute(
+                "SELECT * FROM automation_runs WHERE status IN ('queued', 'running', 'waiting_approval')"
+            )
+            return [dict(row) for row in await cursor.fetchall()]
 
     async def create_automation_run(self, run: Mapping[str, Any]) -> dict[str, Any]:
         """Insert one automation run."""

@@ -103,22 +103,14 @@ class SecretRedactor:
         if isinstance(value, str):
             return self.redact_text(value)
         if isinstance(value, dict):
-            return {k: self.redact_value(v) for k, v in value.items()}
-        if isinstance(value, list):
+            return {self.redact_value(k): self.redact_value(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
             return [self.redact_value(v) for v in value]
         return value
 
     def redact_messages(self, messages: list[ChatMessage]) -> list[ChatMessage]:
         """Return copies of the messages with secrets redacted."""
-        out: list[ChatMessage] = []
-        for message in messages:
-            copied = message.model_copy(deep=True)
-            copied.content = self.redact_text(copied.content)
-            copied.tool_calls = [
-                tool_call.model_copy(
-                    update={"arguments": self.redact_value(tool_call.arguments)}
-                )
-                for tool_call in copied.tool_calls
-            ]
-            out.append(copied)
-        return out
+        return [
+            ChatMessage.model_validate(self.redact_value(message.model_dump()))
+            for message in messages
+        ]

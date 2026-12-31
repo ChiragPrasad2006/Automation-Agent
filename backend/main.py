@@ -21,7 +21,7 @@ if _REPO_ROOT not in sys.path:
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from backend.api.routes import health, models, projects, runs, sessions
+from backend.api.routes import harness, health, models, operator_controls, projects, runs, sessions
 from backend.api.routes import agents as agents_routes
 from backend.api.routes import context as context_routes
 from backend.api.routes import desktop as desktop_routes
@@ -31,6 +31,7 @@ from backend.api.routes import memory as memory_routes
 from backend.api.routes import settings as settings_routes
 from backend.api.routes import skills as skills_routes
 from backend.api.ws import router as ws_router
+from backend.automation.harness import CookbookHarness
 from backend.automation.scheduler import AutomationScheduler
 from backend.automation.worker import AutomationWorker
 from backend.config import Settings, get_profiles, get_settings, load_profiles
@@ -38,7 +39,9 @@ from backend.core.events import EventBus
 from backend.core.orchestrator import Orchestrator
 from backend.desktop.manager import DesktopControllerManager
 from backend.mcp.manager import McpManager
+from backend.integrations.discord_bot import DiscordBot
 from backend.memory.manager import ProjectMemoryManager
+from backend.operator_service import OperatorService
 from backend.providers.gateway import ModelGateway, ProviderRouter, VramTelemetry
 from backend.providers.llama_manager import LlamaServerManager
 from backend.providers.privacy import SecretRedactor
@@ -57,6 +60,7 @@ from backend.tools.discovery import register_discovery_tools
 from backend.tools.memory_tools import register_memory_tools
 from backend.tools.packs import register_automation_pack
 from backend.tools.phase2 import register_phase2_tools
+from backend.tools.research_tools import ResearchTools, register_research_tools
 from backend.tools.registry import ToolRegistry
 from backend.tools.web_tools import register_web_tools
 
@@ -80,23 +84,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         repository = Repository(str(db_path))
         event_bus = EventBus()
-        llama_manager = LlamaServerManager(log_dir=db_path.parent / "logs")
         vram = VramTelemetry()
         redactor = SecretRedactor()
+        redactor.register_secrets([
+            resolved.discord_bot_token, resolved.openrouter_api_key, resolved.exa_api_key, resolved.tavily_api_key,
+        ])
         # Phase 7 — the DPAPI secret vault.  It is bound to the current
         # Windows user, so the file is useless to any other account.
         secret_store = WindowsSecretStore(db_path.parent / "secrets.dpapi.json")
-        # Every stored secret is redacted from the next request onwards.
-        redactor.register_vault(secret_store)
-        router = ProviderRouter(
-            profiles, llama_manager, redactor, secret_store=secret_store
-        )
         # Phase 6 — the priority resource scheduler.  Local inference takes
         # a GPU slot, background jobs wait behind interactive requests and
         # the VRAM guard defers them when the card is short on memory.
         resource_scheduler = ResourceScheduler(
             vram_threshold_mb=resolved.background_vram_threshold_mb,
             free_vram_probe=build_free_vram_probe(vram),
+        )
+        llama_manager = LlamaServerManager(log_dir=db_path.parent / "logs", resources=resource_scheduler)
+        router = ProviderRouter(
+            profiles, llama_manager, redactor, secret_store=secret_store
         )
         gateway = ModelGateway(
             profiles,
@@ -121,6 +126,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # Phase 8 — native web search/fetch (PACK_WEB) & Tree-sitter code intel (PACK_CORE).
         register_web_tools(registry, cache_db_path=db_path.parent / "web_cache.db")
         register_code_intel_tools(registry)
+        register_research_tools(
+            registry, ResearchTools(resolved, secret_store, redactor, db_path.parent / "artifacts")
+        )
         # Phase 7 — the per-run telemetry.
         telemetry_recorder = TelemetryRecorder(repository)
 
@@ -204,6 +212,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.memory_manager = memory_manager
         app.state.secret_store = secret_store
         app.state.telemetry_recorder = telemetry_recorder
+        app.state.harness = CookbookHarness(
+            orchestrator=orchestrator, repository=repository, scheduler=automation_scheduler,
+            artifact_dir=db_path.parent / "artifacts",
+        )
+        automation_worker.harness = app.state.harness
+        app.state.operator = OperatorService(app.state)
+        app.state.discord_bot = DiscordBot(app.state)
+        if resolved.discord_enabled:
+            await app.state.discord_bot.start()
 
         telemetry_task = asyncio.create_task(_vram_loop(app, event_bus))
         app.state.telemetry_task = telemetry_task
@@ -240,16 +257,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await telemetry_task
             except asyncio.CancelledError:
                 pass
+            await app.state.discord_bot.stop()
+            await app.state.harness.cancel_active()
+            await automation_scheduler.shutdown()
+            for run_id in list(orchestrator._tasks):
+                await orchestrator.cancel(run_id)
             await desktop_manager.stop()
-            # Phase 4 — terminate every MCP child process before the
-            # backend exits, so no orphan Node/Python process survives.
             await mcp_manager.shutdown_all()
-            # Phase 6 — stop the automation scheduler (and its watchers)
-            # before the backend exits.
-            try:
-                await automation_scheduler.shutdown()
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Could not stop the automation scheduler: %s", exc)
             await llama_manager.stop()
             await gateway.close()
             logger.info("Backend shutdown complete; llama-server stopped")
@@ -278,6 +292,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     app.include_router(health.router)
+    app.include_router(harness.router)
+    app.include_router(operator_controls.router)
     app.include_router(models.router)
     app.include_router(sessions.router)
     app.include_router(runs.router)

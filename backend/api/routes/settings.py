@@ -163,7 +163,7 @@ def _export_model_profiles(gateway: ModelGateway) -> list[dict[str, Any]]:
         profiles.append(
             {
                 "id": profile.id,
-                "label": profile.label,
+                "label": _portable_label(profile.id, profile.kind.value, profile.label, profile.model),
                 "kind": profile.kind.value,
                 "is_local": profile.is_local,
                 "model": profile.model,
@@ -174,6 +174,15 @@ def _export_model_profiles(gateway: ModelGateway) -> list[dict[str, Any]]:
             }
         )
     return profiles
+
+
+def _portable_label(profile_id: str, kind: str, label: str, model: str) -> str:
+    """Remove runtime model substitutions made when loading generic labels."""
+    if kind == "llama" and model and (label == model or label.startswith(model + " · ")):
+        return "Local GGUF" + label[len(model):]
+    if profile_id == "ollama_local" and model and label == f"Ollama Local ({model})":
+        return "Ollama Local"
+    return label
 
 
 async def build_export(
@@ -239,6 +248,15 @@ async def import_settings(
     its contents are bound to the Windows user.
     """
     config = dict(payload.config or {})
+    model_profiles = config.get("model_profiles") or []
+    if not isinstance(model_profiles, list):
+        raise HTTPException(status_code=400, detail="model_profiles must be a list")
+    config_path = None
+    if model_profiles:
+        resolved = getattr(getattr(getattr(request, "app", None), "state", None), "settings", None)
+        if resolved is None:
+            raise HTTPException(status_code=500, detail="Models configuration path is unavailable")
+        config_path = resolved.resolved_models_config()
     imported: dict[str, int] = {}
 
     agent_profiles = config.get("agent_profiles") or []
@@ -297,11 +315,7 @@ async def import_settings(
 
     # The model profiles are configuration, not runtime state: they are
     # written back to the active YAML config path so a restart keeps them.
-    model_profiles = config.get("model_profiles") or []
     if model_profiles:
-        app_settings = getattr(getattr(request, "app", None), "state", None)
-        resolved = getattr(app_settings, "settings", None)
-        config_path = resolved.resolved_models_config() if resolved is not None else None
         _write_model_profiles(model_profiles, config_path=config_path)
     imported["model_profiles"] = len(model_profiles)
 
@@ -319,17 +333,18 @@ def _write_model_profiles(
 
     import yaml
 
-    from backend.config import REPO_ROOT
-
-    path = Path(config_path) if config_path is not None else REPO_ROOT / "config" / "models.yaml"
+    if config_path is None:
+        raise ValueError("A models configuration path is required")
+    path = Path(config_path)
     existing: dict[str, Any] = {}
     if path.exists():
         try:
             loaded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-            if isinstance(loaded, dict):
-                existing = loaded
-        except (OSError, yaml.YAMLError):
-            existing = {}
+            if not isinstance(loaded, dict) or not isinstance(loaded.get("profiles", []), list):
+                raise HTTPException(status_code=400, detail="Existing models configuration is invalid")
+            existing = loaded
+        except (OSError, yaml.YAMLError) as exc:
+            raise HTTPException(status_code=400, detail="Existing models configuration cannot be read") from exc
 
     by_id = {
         str(entry.get("id")): entry
@@ -344,7 +359,9 @@ def _write_model_profiles(
             continue
         entry = dict(by_id.get(profile_id) or {"id": profile_id})
         kind = str(profile.get("kind") or "openai_compat")
-        raw_label = str(profile.get("label") or profile_id)
+        raw_label = _portable_label(
+            profile_id, kind, str(profile.get("label") or profile_id), str(profile.get("model") or "")
+        )
         entry["kind"] = kind
         entry["is_local"] = bool(profile.get("is_local", False))
         if kind == "llama":

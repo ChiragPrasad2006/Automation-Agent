@@ -10,17 +10,22 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import logging
+import re
 import time
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import httpx
 
 from backend.config import ModelProfile
+from backend.execution.command_runner import CommandRunner
+from backend.providers.resource_scheduler import ResourceDeferred, ResourceScheduler
 from backend.execution.win_job import (
     IS_WINDOWS,
     WindowsJobObject,
+    default_child_env,
     kernel32,
     resume,
     spawn_suspended,
@@ -33,6 +38,23 @@ logger = logging.getLogger(__name__)
 JobObject = WindowsJobObject
 
 STILL_ACTIVE = 259
+
+
+@lru_cache(maxsize=None)
+def _load_mode_flags(binary: Path) -> tuple[str, ...]:
+    """Detect the non-mmap option for an explicitly requested RAM load."""
+    result = CommandRunner(max_inline_bytes=1024 * 1024).run(
+        [str(binary), "--help"], cwd=binary.parent, timeout=15
+    )
+    if not result.ok:
+        raise RuntimeError("Could not verify llama-server loading options")
+    help_text = result.stdout + "\n" + result.stderr
+    if re.search(r"(?<!\S)--load-mode\b", help_text):
+        return ("--load-mode", "none")
+    if re.search(r"(?<!\S)--no-mmap\b", help_text):
+        return ("--no-mmap",)
+    raise RuntimeError("llama-server does not advertise a non-mmap loading option")
+
 
 @dataclass
 class LlamaServerStatus:
@@ -56,6 +78,7 @@ class _RunningServer:
     process_handle: int | None = None
     log_path: Path | None = None
     started_at: float = field(default_factory=time.time)
+    process: asyncio.subprocess.Process | None = None
 
 
 class LlamaServerManager:
@@ -66,18 +89,22 @@ class LlamaServerManager:
         log_dir: str | Path = "logs",
         health_timeout: float = 180.0,
         poll_interval: float = 1.0,
+        resources: ResourceScheduler | None = None,
     ) -> None:
         self.log_dir = Path(log_dir)
         self.health_timeout = health_timeout
         self.poll_interval = poll_interval
         self._current: _RunningServer | None = None
         self._lock = asyncio.Lock()
+        self.resources = resources or ResourceScheduler()
+        self._monitor: asyncio.Task[None] | None = None
+        self._pressure_error: str | None = None
 
     # ------------------------------------------------------------------ helpers
     @property
     def status(self) -> LlamaServerStatus:
         if not self._current:
-            return LlamaServerStatus()
+            return LlamaServerStatus(error=self._pressure_error)
         running = self._current.pid > 0 and self._is_alive(self._current)
         return LlamaServerStatus(
             running=running,
@@ -91,6 +118,8 @@ class LlamaServerManager:
 
     @staticmethod
     def _is_alive(server: _RunningServer) -> bool:
+        if server.process is not None:
+            return server.process.returncode is None
         if server.process_handle and IS_WINDOWS:  # pragma: no cover - Windows path
             code = ctypes.c_ulong()
             if kernel32().GetExitCodeProcess(server.process_handle, ctypes.byref(code)):
@@ -111,6 +140,18 @@ class LlamaServerManager:
             raise FileNotFoundError(f"GGUF model not found: {model}")
 
         args = list(profile.args)
+        if profile.no_mmap:
+            if "--mmap" in args or "--load-mode" in args:
+                raise ValueError("Configure RAM loading with no_mmap only")
+            args = [a for a in args if a != "--no-mmap"]
+            args.extend(_load_mode_flags(binary.resolve()))
+        elif "--no-mmap" in args:
+            index = args.index("--no-mmap")
+            args[index:index + 1] = _load_mode_flags(binary.resolve())
+        elif "--load-mode" in args:
+            index = args.index("--load-mode")
+            if args[index:index + 2] == ["--load-mode", "none"]:
+                args[index:index + 2] = _load_mode_flags(binary.resolve())
         # Keep --host / --port synchronized with env-resolved profile.host / profile.port.
         for flag, value in (("--host", profile.host), ("--port", str(profile.port))):
             if flag in args:
@@ -127,29 +168,36 @@ class LlamaServerManager:
     async def start(self, profile: ModelProfile) -> LlamaServerStatus:
         """Start llama-server for the profile (serialized to prevent overlapping swaps)."""
         async with self._lock:
+            self.resources.require_capacity(profile)
+            command = await asyncio.to_thread(self.build_command, profile)
+            self.resources.require_capacity(profile)
             await self._stop_unlocked()
-            command = self.build_command(profile)
             self.log_dir.mkdir(parents=True, exist_ok=True)
             log_path = self.log_dir / f"llama-server-{profile.id}.log"
 
-            if IS_WINDOWS:
-                pid, job, process_handle = await asyncio.to_thread(
-                    self._spawn_windows, command, log_path
-                )
-                server = _RunningServer(
-                    profile=profile, pid=pid, job=job, process_handle=process_handle,
-                    log_path=log_path,
-                )
-            else:  # pragma: no cover - non-Windows fallback
-                with log_path.open("ab") as log_file:
-                    process = await asyncio.create_subprocess_exec(
-                        *command, stdout=log_file, stderr=asyncio.subprocess.STDOUT
-                    )
-                pid = process.pid
-                server = _RunningServer(profile=profile, pid=pid, log_path=log_path)
-
-            self._current = server
-            healthy = await self.wait_for_health(profile, timeout=self.health_timeout)
+            self._pressure_error = None
+            spawn = asyncio.create_task(self._launch(profile, command, log_path))
+            try:
+                self._current = await asyncio.shield(spawn)
+            except asyncio.CancelledError:
+                # The Windows worker may still be attaching the child to its job.
+                while not spawn.done():
+                    try:
+                        await asyncio.shield(spawn)
+                    except asyncio.CancelledError:
+                        continue
+                self._current = spawn.result()
+                await self._stop_unlocked()
+                raise
+            pid = self._current.pid
+            try:
+                healthy = await self.wait_for_health(profile, timeout=self.health_timeout)
+                if healthy and (profile.min_free_ram_mb or profile.min_free_vram_mb):
+                    self.resources.require_capacity(profile, resident=True)
+                    self._monitor = asyncio.create_task(self._watch_capacity(self._current))
+            except BaseException:
+                await self._stop_unlocked()
+                raise
             if not healthy:
                 tail = ""
                 if log_path.exists():
@@ -167,6 +215,34 @@ class LlamaServerManager:
                 )
             return self.status
 
+    async def _watch_capacity(self, server: _RunningServer) -> None:
+        """Unload the guarded instance if headroom disappears between requests."""
+        while self._current is server:
+            await asyncio.sleep(self.poll_interval)
+            async with self._lock:
+                if self._current is not server or not self._is_alive(server):
+                    return
+                try:
+                    self.resources.require_capacity(server.profile, resident=True)
+                except ResourceDeferred as exc:
+                    self._pressure_error = f"Unloaded model due to memory pressure: {exc.reason}"
+                    logger.warning("%s", self._pressure_error)
+                    await self._stop_unlocked()
+                    return
+
+    async def _launch(
+        self, profile: ModelProfile, command: list[str], log_path: Path
+    ) -> _RunningServer:
+        if IS_WINDOWS:
+            pid, job, handle = await asyncio.to_thread(self._spawn_windows, command, log_path)
+            return _RunningServer(profile, pid, job=job, process_handle=handle, log_path=log_path)
+        with log_path.open("ab") as log_file:
+            process = await asyncio.create_subprocess_exec(
+                *command, stdout=log_file, stderr=asyncio.subprocess.STDOUT,
+                env=default_child_env(),
+            )
+        return _RunningServer(profile, process.pid, process=process, log_path=log_path)
+
     def _spawn_windows(
         self, command: list[str], log_path: Path
     ) -> tuple[int, WindowsJobObject, int]:
@@ -174,7 +250,9 @@ class LlamaServerManager:
         job = WindowsJobObject()
         spawned = None
         try:
-            spawned = spawn_suspended(command, stdout_path=log_path, stderr_path=log_path)
+            spawned = spawn_suspended(
+                command, stdout_path=log_path, stderr_path=log_path, env=default_child_env()
+            )
             job.assign(spawned.process_handle)
             resume(spawned)
         except Exception:
@@ -191,10 +269,17 @@ class LlamaServerManager:
 
     # --------------------------------------------------------------------- stop
     async def _stop_unlocked(self) -> None:
+        monitor, self._monitor = self._monitor, None
+        if monitor and monitor is not asyncio.current_task():
+            monitor.cancel()
         server = self._current
         self._current = None
         if not server:
             return
+        if server.process is not None:
+            if server.process.returncode is None:
+                server.process.kill()
+            await server.process.wait()
         if server.job is not None:  # pragma: no cover - Windows path
             server.job.terminate()
             server.job.close()
@@ -219,6 +304,7 @@ class LlamaServerManager:
         url = profile.health_url
         async with httpx.AsyncClient(timeout=5.0) as client:
             while time.monotonic() < deadline:
+                self.resources.require_capacity(profile, resident=True)
                 if self._current and not self._is_alive(self._current):
                     return False
                 try:

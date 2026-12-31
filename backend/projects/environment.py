@@ -17,6 +17,8 @@ import json
 import os
 import shutil
 import subprocess
+
+from backend.execution.command_runner import capture_command
 import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -53,15 +55,7 @@ class PythonEnvironment:
 def _run_version(interpreter: str | Path) -> tuple[str, str]:
     """Run ``<python> --version`` and return ``(version, error)``."""
     try:
-        completed = subprocess.run(  # noqa: S603
-            [str(interpreter), "--version"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=LAUNCHER_TIMEOUT,
-            check=False,
-        )
+        completed = capture_command([str(interpreter), "--version"], timeout=LAUNCHER_TIMEOUT)
     except (OSError, subprocess.SubprocessError) as exc:
         return "", str(exc)
     output = (completed.stdout or completed.stderr or "").strip()
@@ -100,15 +94,7 @@ def _launcher_candidates() -> list[tuple[str, Path]]:
     if not launcher:
         return candidates
     try:
-        completed = subprocess.run(  # noqa: S603
-            [launcher, "-0p"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=LAUNCHER_TIMEOUT,
-            check=False,
-        )
+        completed = capture_command([launcher, "-0p"], timeout=LAUNCHER_TIMEOUT)
     except (OSError, subprocess.SubprocessError):
         return candidates
     if completed.returncode != 0:
@@ -202,15 +188,7 @@ def inspect_packages(
     if not interpreter:
         return []
     try:
-        completed = subprocess.run(  # noqa: S603
-            [str(interpreter), "-m", "pip", "list", "--format=json", "--disable-pip-version-check"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            check=False,
-        )
+        completed = capture_command([str(interpreter), "-m", "pip", "list", "--format=json", "--disable-pip-version-check"], timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         return []
     if completed.returncode != 0:

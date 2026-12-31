@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from backend.automation.models import JobPermissions, TriggerType
 from backend.automation.scheduler import AutomationScheduler
@@ -50,7 +50,12 @@ class CreateJobRequest(BaseModel):
 
     name: str = Field(min_length=1, description="A human-readable job name")
     project_id: str = Field(default="", description="The workspace the job runs in")
-    prompt: str = Field(min_length=1, description="What the job should do")
+    prompt: str = ""
+    no_agent: StrictBool = False
+    no_agent_gate_script: str = ""
+    allow_memory: StrictBool = False
+    expected_interval_minutes: float = Field(default=0, ge=0, allow_inf_nan=False)
+    harness_task_id: str = ""
     profile_id: str = Field(default="", description="The model profile to use")
     trigger_type: TriggerType = Field(
         default=TriggerType.MANUAL, description="How the job is triggered"
@@ -72,6 +77,11 @@ class UpdateJobRequest(BaseModel):
     name: str | None = None
     project_id: str | None = None
     prompt: str | None = None
+    no_agent: StrictBool | None = None
+    no_agent_gate_script: str | None = None
+    allow_memory: StrictBool | None = None
+    expected_interval_minutes: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    harness_task_id: str | None = None
     profile_id: str | None = None
     trigger_type: TriggerType | None = None
     trigger_config: dict[str, Any] | None = None
@@ -95,17 +105,12 @@ async def create_job(
     scheduler: AutomationScheduler = Depends(get_automation_scheduler),
 ) -> dict[str, Any]:
     """Create an automation job."""
-    job = await scheduler.create_job(
-        name=payload.name,
-        project_id=payload.project_id,
-        prompt=payload.prompt,
-        profile_id=payload.profile_id,
-        trigger_type=payload.trigger_type,
-        trigger_config=payload.trigger_config,
-        permissions=payload.permissions,
-        timeout_minutes=payload.timeout_minutes,
-        max_retries=payload.max_retries,
-    )
+    if not (payload.prompt.strip() or payload.no_agent_gate_script or payload.harness_task_id):
+        raise HTTPException(status_code=422, detail="A prompt, probe script or harness task is required")
+    try:
+        job = await scheduler.create_job(**payload.model_dump(mode="json"))
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return job
 
 
@@ -130,7 +135,10 @@ async def update_job(
 ) -> dict[str, Any]:
     """Update an automation job."""
     updates = payload.model_dump(mode="json", exclude_none=True)
-    job = await scheduler.update_job(job_id, updates)
+    try:
+        job = await scheduler.update_job(job_id, updates)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     if job is None:
         raise HTTPException(status_code=404, detail="Automation job not found")
     return job
@@ -166,6 +174,8 @@ async def resume_job(
     scheduler: AutomationScheduler = Depends(get_automation_scheduler),
 ) -> dict[str, Any]:
     """Resume a paused automation job."""
+    if scheduler.emergency_stopped:
+        raise HTTPException(status_code=409, detail="Automation scheduler is stopped")
     job = await scheduler.resume_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Automation job not found")
@@ -178,6 +188,8 @@ async def run_job_now(
     scheduler: AutomationScheduler = Depends(get_automation_scheduler),
 ) -> dict[str, Any]:
     """Run an automation job immediately."""
+    if scheduler.emergency_stopped:
+        raise HTTPException(status_code=409, detail="Automation scheduler is stopped")
     run = await scheduler.trigger_now(job_id)
     if run is None:
         raise HTTPException(status_code=404, detail="Automation job not found")

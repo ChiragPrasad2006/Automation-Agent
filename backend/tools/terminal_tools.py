@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import re
 import subprocess
+
+from backend.execution.command_runner import capture_command
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -91,7 +93,7 @@ def execute_command(
         timeout=timeout,
         env_overrides=env_overrides,
     )
-    return result.to_dict()
+    return {**result.to_dict(), "untrusted_external_data": True}
 
 
 def preview_execute_command(
@@ -143,7 +145,7 @@ def run_script(
         timeout=timeout,
         env_overrides=context.env_overrides if context else {},
     )
-    payload = result.to_dict()
+    payload = {**result.to_dict(), "untrusted_external_data": True}
     payload["interpreter"] = interpreter
     return payload
 
@@ -196,15 +198,7 @@ def _detect_test_runner(interpreter: str) -> str:
     if not interpreter:
         return ""
     try:
-        completed = subprocess.run(  # noqa: S603
-            [interpreter, "-c", "import pytest"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=60,
-            check=False,
-        )
+        completed = capture_command([interpreter, "-c", "import pytest"], timeout=60)
     except (OSError, subprocess.SubprocessError):
         return ""
     return "pytest" if completed.returncode == 0 else "unittest"
@@ -250,7 +244,7 @@ def run_tests(
         timeout=timeout,
         env_overrides=context.env_overrides if context else {},
     )
-    payload = result.to_dict()
+    payload = {**result.to_dict(), "untrusted_external_data": True}
     payload["interpreter"] = interpreter
     payload["runner"] = runner_name
     payload["summary"] = _summarize_pytest(result.stdout + result.stderr)
@@ -308,7 +302,7 @@ def read_output_chunk(
     if os.path.normcase(common) != os.path.normcase(str(base_dir)) or path.parent != base_dir:
         raise ToolInputError(f"Invalid log_id: {log_id!r}")
     try:
-        return _read_chunk(path, offset=offset, limit=limit)
+        return {**_read_chunk(path, offset=offset, limit=limit), "untrusted_external_data": True}
     except FileNotFoundError as exc:
         raise ToolInputError(str(exc)) from exc
 

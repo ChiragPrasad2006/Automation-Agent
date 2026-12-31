@@ -114,6 +114,8 @@ DEFAULT_TOOL_TIERS: dict[str, int] = {
     "memory.list_facts": TIER_READ,
     "memory.propose_fact": TIER_MODIFY,
     # Phase 8 — native web search/fetch & Tree-sitter code intelligence (Tier 0)
+    "research.verify_claim": TIER_READ,
+    "research.deep_brief": TIER_READ,
     "web.search": TIER_READ,
     "web.fetch": TIER_READ,
     "code.list_outline": TIER_READ,

@@ -346,6 +346,7 @@ def spawn_suspended(
     *,
     cwd: str | Path | None = None,
     env: Mapping[str, str] | None = None,
+    stdin_path: Path | None = None,
     stdout_path: Path | None = None,
     stderr_path: Path | None = None,
 ) -> SpawnedProcess:
@@ -372,7 +373,7 @@ def spawn_suspended(
             stderr_path.parent.mkdir(parents=True, exist_ok=True)
             stderr_handle = open_inheritable_file(stderr_path)
             handles.append(stderr_handle)
-        stdin_handle = open_nul_handle()
+        stdin_handle = open_inheritable_file(stdin_path, append=False) if stdin_path else open_nul_handle()
         handles.append(stdin_handle)
 
         startup = STARTUPINFOW()

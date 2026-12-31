@@ -1,4 +1,4 @@
-# Automation-Agent — Phase 8
+# Automation-Agent — Phase 9
 
 A local-first AI coding & automation platform.
 
@@ -9,13 +9,17 @@ search/fetch, Tree-sitter code intelligence, a serializable agent state machine
 with a pause/resume approval flow, and a React + TypeScript + Vite frontend that
 ships as a Tauri desktop app.
 
+[Phase 9](#15-phase-9--headless-operation) adds a terminal daemon, supervised
+Cookbook tasks, watchdog jobs, RAM-aware model loading, EvidenceLens research
+and optional private Discord controls. See [implementation and verification](PHASE9_TODO.md).
+
 **Phase 8** adds native web tools (`web.search`, `web.fetch`), Tree-sitter symbol
 intelligence (`code.list_outline`, `code.find_symbol`, `code.find_references`),
 multi-provider configs (Ollama, Our Free Model, NVIDIA NIM), real token-telemetry
 benchmarking, `windows-mcp` templates, and Win32 Job Object process-tree safety
 in the Tauri shell.
 
-Status: see [`PHASE8_TODO.md`](PHASE8_TODO.md) for the tracked checklist.
+The [Phase 8 checklist](PHASE8_TODO.md) records earlier work.
 Phase 7 checklist: [`PHASE7_TODO.md`](PHASE7_TODO.md).
 Phase 6 checklist: [`PHASE6_TODO.md`](PHASE6_TODO.md).
 Phase 2 checklist: [`PHASE2_TODO.md`](PHASE2_TODO.md).
@@ -979,3 +983,140 @@ cd ..
 .\.venv\Scripts\python.exe scripts\verify_live_mcp_and_tauri.py --mcp
 .\.venv\Scripts\python.exe scripts\verify_live_mcp_and_tauri.py --tauri
 ```
+
+## 15. Phase 9 — Headless operation
+
+### Start a local daemon
+
+From the repository root in PowerShell, run one backend against the database.
+Stop the Tauri-managed backend first if it already owns the same database.
+
+```powershell
+$py = 'D:\MLops\.venv\Scripts\python.exe'
+& $py -m pip install -r requirements.txt
+& $py -m backend.cli daemon --host 127.0.0.1 --port 8000
+```
+
+Open another PowerShell in the same folder. The client talks to the running
+loopback API. For a different port, put `--port 8181` before the client command.
+
+```powershell
+$py = 'D:\MLops\.venv\Scripts\python.exe'
+& $py -m backend.cli status
+& $py -m backend.cli cron list
+& $py -m backend.cli approvals list
+```
+
+### Run a Cookbook task
+
+Configure a worker and a separate cloud reviewer first. The reviewer defaults to
+`ofm_deepseek_v41_flash` and must have no fallback. The reviewer receives a
+redacted diff, task, rubric and check output. Only use projects whose code may
+be shared with that provider. Redaction cannot identify every confidential detail.
+
+```powershell
+$project = 'C:\work\my-project'
+$task = & $py -m backend.cli task init "Add a CSV export and tests" --project $project --pytest --expect export.py | ConvertFrom-Json
+& $py -m backend.cli task run $task.task_id
+& $py -m backend.cli approvals list
+# After inspecting the write preview, use the run ID from the list.
+$runId = Read-Host 'Run ID to approve'
+& $py -m backend.cli approvals approve $runId
+& $py -m backend.cli task status $task.task_id
+```
+
+Replace angle-bracket placeholders before running commands. Use `approvals reject <run_id>`
+to decline a change, or `task step <task_id>` for one attempt. Approval state
+survives a restart. A standalone run continues after approval. Reissue
+`task run <task_id>` to retry deferred work. A deferred review reuses the worker output.
+
+* `task init` accepts a registered project ID or directory, `--profile`,
+  `--review-profile`, repeated `--expect` paths and optional `--pytest`.
+  Enable pytest only for trusted code. The process runs as your Windows user.
+* Git worktrees start at committed HEAD. Uncommitted edits stay in the original
+  checkout. Other directories get an isolated snapshot and Git baseline.
+  Inspect the returned `worktree` path before integrating changes. Nothing merges
+  or pushes automatically.
+* Each attempt uses a fresh session, at most 12 steps and a 16K context limit.
+  The worker receives a single deliverable, a progress excerpt and five recent
+  commits. Writes require approval. Checks include a nonempty diff, Git whitespace
+  checks, expected files and optional pytest. Both deterministic checks and the
+  reviewer must pass. Two failed attempts escalate and preserve the workspace.
+* The worktree contains `.agent_harness/<task_id>/tasks.json`, `progress.md` and
+  `rubric.json`. The REST equivalents are `POST /api/harness/init`,
+  `POST /api/harness/{task_id}/step`, `POST /api/harness/{task_id}/run-all`
+  and `GET /api/harness/{task_id}/status`.
+
+### Schedule a watchdog
+
+Create a job through `POST /api/automations/jobs`. Replace the project ID and
+review the probe before enabling it. A probe runs with your account's privileges.
+
+```json
+{
+  "name": "Build health",
+  "project_id": "your_project_id",
+  "prompt": "Summarize new failures",
+  "trigger_type": "interval",
+  "trigger_config": {"seconds": 300},
+  "no_agent": true,
+  "no_agent_gate_script": "scripts/health.py",
+  "permissions": {"execute_commands": true},
+  "expected_interval_minutes": 10,
+  "allow_memory": false
+}
+```
+
+The scheduler pins the script hash. Resubmit the script path after reviewing any
+changes. The approved snapshot runs with the project as its working directory,
+a scrubbed environment and a 60-second timeout. Use paths relative to the working
+directory. Empty stdout or `NO_ISSUES` finishes silently at zero tokens. Other
+stdout becomes untrusted input. A final `[SILENT]` suppresses alerts. Memory
+writes require an explicit grant. Pinned project and preference data are capped
+at 2,200 and 1,375 characters respectively.
+
+Set `harness_task_id` to schedule an initialized task with `read_files`,
+`write_files` and `use_worktree` permissions. Pytest also requires
+`execute_commands`. A scheduled approval completes the current checkpoint.
+Remaining work resumes on the next tick. Missed heartbeats are checked every
+30 seconds for active, non-manual jobs. The alert can repeat after a restart.
+
+Use `cron pause <id>`, `cron resume <id>` or `cron run <id>`.
+`kill` cancels active runs, pauses jobs and trips the desktop kill switch.
+Restart the daemon to clear the scheduler stop, then resume selected jobs.
+The CLI does not expose a network listener beyond loopback.
+
+### Model memory limits
+
+Set `LOCAL_MOE_GGUF_PATH` for `qwen35_35b_a3b_iq4xs` or
+`LOCAL_GLM_GGUF_PATH` for `glm47_flash_iq4xs` along with `LLAMA_SERVER_PATH`.
+Configure `LOCAL_GGUF_PATH` for the smaller `qwen35_9b_q8_86k` fallback.
+The manager probes the binary for `--load-mode none` or legacy `--no-mmap`.
+Both guarded profiles require at least 11,500 MiB available RAM and 5,500 MiB
+free VRAM, plus a combined size check for the GGUF and 1 GiB headroom.
+Missing readings or insufficient capacity trigger fallback or deferral.
+Explicit model switching reports a refusal. A running guarded model is unloaded
+on observed loss of headroom (1 GiB RAM or 256 MiB VRAM) or missing telemetry.
+Check `status` for the reason. Sampling cannot guarantee zero Windows paging
+between checks. The application leaves the system pagefile settings alone.
+
+### Optional integrations
+
+* **EvidenceLens** uses a trusted Research-Agent checkout in `RESEARCH_AGENT_PATH`
+  and its interpreter in `RESEARCH_AGENT_PYTHON`. Install that project's dependencies
+  in the selected environment. The adapter supports `src/evidencelens/pipeline.py`
+  or a `research_agent.py` that reads JSON from stdin and returns JSON on stdout.
+  Provider keys are limited to `NVIDIA_NIM_API_KEY`, `OPENROUTER_API_KEY`,
+  `EXA_API_KEY` and `TAVILY_API_KEY` from DPAPI or the environment.
+  The research pack exposes `research.verify_claim` and `research.deep_brief`.
+  Reports are untrusted. Full redacted results are stored beside the database
+  in `artifacts/research_<id>.json`. The model sees fewer than 4,000 characters.
+* **Private Discord** starts with `daemon --discord` or `AGENT_DISCORD_ENABLED=true`.
+  Save `DISCORD_BOT_TOKEN` in the DPAPI vault and configure
+  `ALLOWED_DISCORD_USER_ID`, `ALLOWED_DISCORD_GUILD_ID`, `DISCORD_REPORTS_CHANNEL_ID`
+  and `DISCORD_APPROVALS_CHANNEL_ID` from `.env.example`. Restrict both channels
+  to the operator and bot. Without a token or valid IDs the gateway stays off.
+  Use `GET /api/integrations/discord/status` to check the outbound connection.
+  The private guild supports `/status`, `/run`, `/task`, `/cron`, `/approvals`
+  and `/kill`. Use registered project IDs. Approval buttons expire in 600 seconds.
+  Pending decisions remain available through the CLI.

@@ -67,9 +67,11 @@ def test_the_packs_endpoint_lists_every_pack(client: TestClient) -> None:
     body = response.json()
 
     names = [pack["name"] for pack in body["packs"]]
-    # Phase 6 added ``automation``; Phase 8 added ``web``.
-    assert names == ["automation", "core", "execution", "file_ops", "git", "meta", "web"]
-    assert body["count"] == 7
+    assert names == ["automation", "core", "execution", "file_ops", "git", "meta", "research", "web"]
+    assert body["count"] == len(names)
+    research = next(pack for pack in body["packs"] if pack["name"] == "research")
+    assert set(research["tools"]) == {"research.deep_brief", "research.verify_claim"}
+    assert not research["always_loaded"] and not research["enabled"]
 
     git_pack = next(pack for pack in body["packs"] if pack["name"] == "git")
     assert "git.get_diff" in git_pack["tools"]

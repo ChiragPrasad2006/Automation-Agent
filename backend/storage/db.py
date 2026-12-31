@@ -7,7 +7,7 @@ from pathlib import Path
 
 import aiosqlite
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -238,6 +238,7 @@ async def init_db(db_path: Path | str) -> None:
         await _migrate_sessions(conn)
         await _migrate_phase3(conn)
         await _migrate_phase7(conn)
+        await _migrate_automation(conn)
         await conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         await conn.commit()
 
@@ -285,6 +286,24 @@ async def _migrate_phase7(conn: aiosqlite.Connection) -> None:
         await conn.execute(
             "ALTER TABLE sessions ADD COLUMN compacted_summary TEXT NOT NULL DEFAULT ''"
         )
+
+
+async def _migrate_automation(conn: aiosqlite.Connection) -> None:
+    """Schema v7 adds opt-in watchdogs, memory grants and scheduled harness jobs."""
+    cursor = await conn.execute("PRAGMA table_info(automation_jobs)")
+    columns = {row[1] for row in await cursor.fetchall()}
+    additions = (
+        ("no_agent", "INTEGER NOT NULL DEFAULT 0"),
+        ("no_agent_gate_script", "TEXT NOT NULL DEFAULT ''"),
+        ("gate_sha256", "TEXT NOT NULL DEFAULT ''"),
+        ("allow_memory", "INTEGER NOT NULL DEFAULT 0"),
+        ("expected_interval_minutes", "REAL NOT NULL DEFAULT 0"),
+        ("last_heartbeat_at", "TEXT NOT NULL DEFAULT ''"),
+        ("harness_task_id", "TEXT NOT NULL DEFAULT ''"),
+    )
+    for column, definition in additions:
+        if column not in columns:
+            await conn.execute(f"ALTER TABLE automation_jobs ADD COLUMN {column} {definition}")
 
 
 def current_schema_version(db_path: Path | str) -> int:

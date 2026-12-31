@@ -252,6 +252,7 @@ graphify-out/
 
 # Phase 6–8 worktrees, benchmark sandboxes, Tauri build outputs, and OS metadata
 .agent_worktrees/
+.agent_harness/
 benchmarks/workdirs/
 src-tauri/target/
 NVIDIA Corporation/

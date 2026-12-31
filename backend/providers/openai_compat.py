@@ -38,6 +38,7 @@ class OpenAICompatProvider(ModelProvider):
         timeout: float = 300.0,
         is_local: bool = True,
         extra_headers: dict[str, str] | None = None,
+        enable_thinking: bool | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
@@ -45,6 +46,7 @@ class OpenAICompatProvider(ModelProvider):
         self.timeout = timeout
         self.is_local = is_local
         self.extra_headers = extra_headers or {}
+        self.enable_thinking = enable_thinking
 
     @property
     def endpoint(self) -> str:
@@ -117,6 +119,8 @@ class OpenAICompatProvider(ModelProvider):
             "temperature": request.temperature,
             "max_tokens": request.max_tokens,
         }
+        if self.enable_thinking is not None:
+            body["chat_template_kwargs"] = {"enable_thinking": self.enable_thinking}
         if request.tools:
             body["tools"] = self._tool_payload(request.tools, mapper=name_map)
 

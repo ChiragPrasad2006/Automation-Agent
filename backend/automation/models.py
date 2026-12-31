@@ -36,6 +36,7 @@ class AutomationRunStatus(str, Enum):
     RUNNING = "running"
     WAITING_APPROVAL = "waiting_approval"
     COMPLETED = "completed"
+    SILENT = "silent"
     FAILED = "failed"
     CANCELLED = "cancelled"
     DEFERRED = "deferred"
@@ -73,6 +74,13 @@ class AutomationJob(BaseModel):
     created_at: str = ""
     updated_at: str = ""
     last_run_at: str = ""
+    no_agent: bool = False
+    no_agent_gate_script: str = ""
+    gate_sha256: str = ""
+    allow_memory: bool = False
+    expected_interval_minutes: float = Field(default=0, ge=0, allow_inf_nan=False)
+    last_heartbeat_at: str = ""
+    harness_task_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return self.model_dump(mode="json")

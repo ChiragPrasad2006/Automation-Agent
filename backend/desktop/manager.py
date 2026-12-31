@@ -210,6 +210,8 @@ class DesktopControllerManager:
             if self._child is not None and self._is_alive(self._child):
                 return await self.get_status()
 
+            if self._child is not None:
+                await self._terminate_child()
             dry = self.effective_dry_run
             token = secrets.token_urlsafe(32)
             self._status = DesktopControllerStatus(
@@ -229,9 +231,8 @@ class DesktopControllerManager:
 
             try:
                 if IS_WINDOWS:
-                    pid, job, process_handle = await asyncio.to_thread(
-                        self._spawn_windows, command, env, log_path
-                    )
+                    # Transfer ownership without an intervening cancellation point.
+                    pid, job, process_handle = self._spawn_windows(command, env, log_path)
                     child = _ChildProcess(
                         pid=pid,
                         port=self.port,
@@ -272,7 +273,13 @@ class DesktopControllerManager:
                 token,
             )
 
-            healthy = await self._wait_for_health()
+            try:
+                healthy = await self._wait_for_health()
+                if healthy:
+                    live = await self._client.status()
+            except BaseException:
+                await self._terminate_child()
+                raise
             if not healthy:
                 await self._terminate_child()
                 self._status = DesktopControllerStatus(
@@ -289,7 +296,6 @@ class DesktopControllerManager:
                 await self._emit_status()
                 return self._status
 
-            live = await self._client.status()
             register_desktop_pack(available=True)
             self._status = DesktopControllerStatus(
                 status="killed" if live.get("killed") else "running",

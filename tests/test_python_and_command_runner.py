@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
@@ -13,6 +14,7 @@ import pytest
 from backend.execution.command_runner import (
     CommandRunner,
     build_child_env,
+    capture_command,
     read_output_chunk,
     truncate_output,
 )
@@ -296,3 +298,34 @@ def test_run_tests_reports_passed_false_on_partial_failure(tmp_path: Path) -> No
     assert result["summary"]["passed"] == 1
     assert result["summary"]["failed"] == 1
     assert result["passed"] is False
+
+def test_internal_probes_scrub_environment(monkeypatch):
+    monkeypatch.setenv("TEST_API_KEY", "private-value")
+    result = capture_command(
+        [sys.executable, "-c", "import os; print(os.getenv('TEST_API_KEY'))"], timeout=10
+    )
+    assert result.returncode == 0 and result.stdout.strip() == "None"
+
+
+@pytest.mark.skipif(not IS_WINDOWS, reason="Windows Job Object cancellation")
+async def test_cancel_reaps_command_before_returning(runner, workdir):
+    ready = workdir / "ready"
+    task = asyncio.create_task(runner.run_async(
+        [sys.executable, "-c", "import os, pathlib, sys, time; "
+         "assert sys.stdin.read() == 'probe'; "
+         "pathlib.Path('ready').write_text(str(os.getpid())); time.sleep(30)"],
+        cwd=workdir, stdin_text="probe", timeout=35,
+    ))
+    try:
+        for _ in range(200):
+            if ready.exists() and ready.stat().st_size:
+                break
+            await asyncio.sleep(0.025)
+        pid = int(ready.read_text())
+        assert process_alive(pid)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=4)
+    assert not process_alive(pid)
+    assert not list(runner.artifact_dir.glob("*.stdin"))

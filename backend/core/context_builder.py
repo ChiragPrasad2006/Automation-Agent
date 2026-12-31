@@ -55,6 +55,93 @@ TRIM_PLACEHOLDER = "[trimmed: see artifact or re-read]"
 
 #: Fallback context window when the active model profile does not declare one.
 DEFAULT_CONTEXT_LENGTH = 32768
+MAX_PROJECT_MEMORY_CHARS = 2200
+MAX_USER_PREFS_CHARS = 1375
+
+
+def _bounded_memory(value: Any, limit: int) -> Any:
+    """Budget the serialized payload, including quotes and escaped characters."""
+    def encoded(item: Any) -> str:
+        return json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+    def key(item: Any) -> tuple[int, str, str]:
+        if isinstance(item, dict):
+            priority = item.get("priority", 0)
+            return (
+                -int(priority) if isinstance(priority, int) else 0,
+                str(item.get("id") or ""),
+                str(item.get("category") or "") if not item.get("id") else "",
+            )
+        return (0, "", encoded(item))
+
+    if isinstance(value, list):
+        result = []
+        for item in sorted(value, key=key):
+            if len(encoded([*result, item])) <= limit:
+                result.append(item)
+                continue
+            if isinstance(item, dict) and isinstance(item.get("content"), str):
+                prefix = item["content"][:limit]
+                candidate = {**item, "content": ""}
+                if len(encoded([*result, candidate])) <= limit:
+                    low, high = 0, len(prefix)
+                    while low < high:
+                        middle = (low + high + 1) // 2
+                        candidate["content"] = prefix[:middle]
+                        if len(encoded([*result, candidate])) <= limit:
+                            low = middle
+                        else:
+                            high = middle - 1
+                    if low:
+                        result.append({**item, "content": prefix[:low]})
+            break
+        return result
+    if isinstance(value, dict):
+        result = {}
+        for name, item in sorted(value.items(), key=lambda pair: (key(pair[1]), pair[0])):
+            if len(encoded({**result, name: item})) <= limit:
+                result[name] = item
+        return result
+    if isinstance(value, str):
+        low, high = 0, min(len(value), limit)
+        while low < high:
+            middle = (low + high + 1) // 2
+            if len(encoded(value[:middle])) <= limit:
+                low = middle
+            else:
+                high = middle - 1
+        return value[:low]
+    return value if len(encoded(value)) <= limit else None
+
+
+def _render_metadata(metadata: dict[str, Any]) -> str:
+    """Preserve unbounded static metadata while limiting durable memory blocks."""
+    bounded = dict(metadata)
+    if not {"memory", "project_memory", "user_prefs", "user_preferences"}.intersection(metadata):
+        project = metadata.get("project")
+        if not isinstance(project, dict) or "memory" not in project:
+            return json.dumps(metadata, ensure_ascii=False, sort_keys=True, indent=2)
+    project = bounded.get("project")
+    if isinstance(project, dict) and "memory" in project:
+        entries = project["memory"]
+        if isinstance(entries, list):
+            prefs = [entry for entry in entries if isinstance(entry, dict)
+                     and entry.get("category") in {"user_preference", "user_preferences", "user_prefs"}]
+            if prefs:
+                entries = [entry for entry in entries if entry not in prefs]
+                bounded["user_prefs"] = prefs
+        bounded["project"] = {
+            **project, "memory": _bounded_memory(entries, MAX_PROJECT_MEMORY_CHARS)
+        }
+    for name, limit in (
+        ("memory", MAX_PROJECT_MEMORY_CHARS), ("project_memory", MAX_PROJECT_MEMORY_CHARS),
+        ("user_prefs", MAX_USER_PREFS_CHARS), ("user_preferences", MAX_USER_PREFS_CHARS),
+    ):
+        if name in bounded:
+            bounded[name] = _bounded_memory(bounded[name], limit)
+    if bounded == metadata and len(json.dumps(metadata, ensure_ascii=False, indent=2)) <= MAX_USER_PREFS_CHARS:
+        return json.dumps(metadata, ensure_ascii=False, sort_keys=True, indent=2)
+    return json.dumps(bounded, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def estimate_tokens(text: str) -> int:
@@ -197,7 +284,7 @@ class ContextBuilder:
         """Static core prompt, pinned metadata and the pinned skills."""
         parts = [self.static_prompt.rstrip()]
         if metadata:
-            payload = json.dumps(metadata, ensure_ascii=False, sort_keys=True, indent=2)
+            payload = _render_metadata(metadata)
             parts.append(f"{PINNED_HEADER}\n```json\n{payload}\n```")
         rendered = self.render_skills(skills)
         if rendered:
@@ -300,9 +387,7 @@ class ContextBuilder:
         core_tokens = estimate_tokens(self.static_prompt)
         metadata_block = ""
         if metadata:
-            metadata_block = json.dumps(
-                metadata, ensure_ascii=False, sort_keys=True, indent=2
-            )
+            metadata_block = _render_metadata(metadata)
         metadata_tokens = estimate_tokens(metadata_block) if metadata_block else 0
         skills_text = self.render_skills(skills)
         skills_tokens = estimate_tokens(skills_text) if skills_text else 0

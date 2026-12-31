@@ -18,6 +18,8 @@ import os
 import re
 import shutil
 import subprocess
+
+from backend.execution.command_runner import capture_command
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -375,15 +377,7 @@ def search_content(
             args.extend(["--ignore-file", str(aiignore)])
         args.extend(["--regexp", pattern, str(target)])
         try:
-            completed = subprocess.run(  # noqa: S603
-                args,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=60,
-                check=False,
-            )
+            completed = capture_command(args, timeout=60)
             if completed.returncode == 2:
                 detail = (completed.stderr or "").strip() or "Invalid regular expression"
                 raise ToolInputError(f"Invalid regular expression: {detail}")

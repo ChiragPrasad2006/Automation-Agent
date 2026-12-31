@@ -6,6 +6,7 @@ import logging
 import time
 from enum import Enum
 from typing import Any, AsyncIterator
+from urllib.parse import urlsplit
 
 from backend.config import ModelProfile
 from backend.providers.base import ChatRequest, ModelProvider, ProviderDelta
@@ -13,7 +14,7 @@ from backend.providers.gemini import GeminiProvider
 from backend.providers.llama_manager import LlamaServerManager
 from backend.providers.openai_compat import OpenAICompatProvider
 from backend.providers.privacy import SecretRedactor
-from backend.providers.resource_scheduler import Priority, ResourceDeferred
+from backend.providers.resource_scheduler import Priority, ResourceDeferred, ResourceScheduler
 from backend.security.secrets import WindowsSecretStore, get_secret_store
 
 logger = logging.getLogger(__name__)
@@ -81,6 +82,9 @@ class ProviderRouter:
         self.profiles = profiles
         self.llama_manager = llama_manager
         self.redactor = redactor or SecretRedactor()
+        self.redactor.register_secrets(profile.api_key for profile in profiles.values() if profile.api_key != "ollama")
+        if secret_store is not None:
+            self.redactor.register_vault(secret_store)
         # Phase 7 — the DPAPI vault.  A secret stored in the vault wins over
         # the plaintext ``.env`` / environment value of the same name.
         self.secret_store = secret_store
@@ -111,6 +115,7 @@ class ProviderRouter:
                 api_key="",
                 model=profile.model or profile.id,
                 is_local=True,
+                enable_thinking=profile.enable_thinking,
             )
         elif profile.kind.value == "gemini":
             provider = GeminiProvider(
@@ -122,6 +127,7 @@ class ProviderRouter:
                 api_key=self.resolve_api_key(profile),
                 model=profile.model,
                 is_local=profile.is_local,
+                enable_thinking=profile.enable_thinking,
             )
         self._providers[profile.id] = provider
         return provider
@@ -175,15 +181,21 @@ class ModelGateway:
 
     def prepare_request(self, profile: ModelProfile, request: ChatRequest) -> ChatRequest:
         """Redact secrets before any cloud egress."""
-        if profile.is_local:
-            return request
-        prepared = request.model_copy(deep=True)
-        prepared.messages = self.redactor.redact_messages(prepared.messages)
-        prepared.tools = [
-            tool.model_copy(update={"description": self.redactor.redact_text(tool.description)})
-            for tool in prepared.tools
-        ]
-        return prepared
+        # A local label must never exempt a remote URL from egress filtering.
+        if profile.is_local and profile.kind.value != "gemini":
+            host = profile.host if profile.kind.value == "llama" else urlsplit(profile.base_url).hostname
+            if host in {"localhost", "127.0.0.1", "::1"}:
+                return request
+        return ChatRequest.model_validate(self.redactor.redact_value(request.model_dump()))
+
+    def check_capacity(self, profile: ModelProfile) -> None:
+        if not (profile.min_free_ram_mb or profile.min_free_vram_mb):
+            return
+        manager = self.router.llama_manager
+        active = manager.status if manager is not None else None
+        resident = bool(active and active.running and active.profile_id == profile.id)
+        resources = self.resource_scheduler or ResourceScheduler()
+        resources.require_capacity(profile, resident=resident)
 
     async def stream_chat(
         self,
@@ -218,15 +230,37 @@ class ModelGateway:
                     slot = await self.resource_scheduler.acquire(
                         priority, candidate, profile.is_local
                     )
-                async for delta in provider.stream_chat(prepared):
-                    if delta.type.value in {"text", "tool_call"}:
-                        emitted = True
-                    yield delta
+                self.check_capacity(profile)
+                manager = self.router.llama_manager
+                if (profile.kind.value == "llama" and manager is not None
+                        and isinstance(provider, OpenAICompatProvider)):
+                    active = manager.status
+                    if not active.running or active.profile_id != candidate:
+                        if not profile.is_configured():
+                            raise ResourceDeferred(f"Configure the GGUF and server paths for {candidate}")
+                        active = await manager.swap(profile)
+                        if not active.running:
+                            raise RuntimeError(active.error or "Local model launch failed")
+                stream = provider.stream_chat(prepared)
+                try:
+                    async for delta in stream:
+                        if delta.type.value in {"text", "tool_call"}:
+                            emitted = True
+                        yield delta
+                finally:
+                    close = getattr(stream, "aclose", None)
+                    if close is not None:
+                        await close()
                 breaker.record_success()
                 return
             except ResourceDeferred as exc:
                 # A VRAM deferral is not a provider fault — never trip the circuit breaker.
+                if emitted:
+                    raise
                 deferred_error = exc
+                fallback = profile.fallback_profile_id
+                if fallback and fallback in self.profiles and fallback not in chain:
+                    chain.append(fallback)
                 logger.info("Profile %s deferred by resource scheduler: %s", candidate, exc)
             except Exception as exc:  # noqa: BLE001 - router must survive provider faults
                 breaker.record_failure()
