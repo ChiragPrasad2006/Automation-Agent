@@ -1117,6 +1117,47 @@ between checks. The application leaves the system pagefile settings alone.
   and `DISCORD_APPROVALS_CHANNEL_ID` from `.env.example`. Restrict both channels
   to the operator and bot. Without a token or valid IDs the gateway stays off.
   Use `GET /api/integrations/discord/status` to check the outbound connection.
-  The private guild supports `/status`, `/run`, `/task`, `/cron`, `/approvals`
-  and `/kill`. Use registered project IDs. Approval buttons expire in 600 seconds.
+  The private guild supports `/status`, `/run`, `/task`, `/cron`, `/approvals`,
+  `/research` and `/kill`. Use registered project IDs. Approval buttons expire in 600 seconds.
   Pending decisions remain available through the CLI.
+
+---
+
+## 16. Phase 10 — Thinking Models, Expanded Output & Full EvidenceLens
+
+See [`PHASE10_TODO.md`](PHASE10_TODO.md) for the tracked checklist and gate status.
+
+### Post-reboot baseline (`i7-12700K` · 16 GB DDR5 · RTX 5060 Ti 8 GB on iGPU display)
+
+- **RAM:** `16,125.4 MB` total, `7,657.7 MB` used (`47.5%`), `8,467.7 MB` available
+- **Swap:** `16,384.0 MB` total, `1.1 MB` used (`0.0%`)
+- **RTX 5060 Ti VRAM:** `8,151.0 MB` total, `260.0 MB` used, `7,891.0 MB` free
+- **Combined free `RAM + VRAM`:** `16,358.7 MB` (~15.98 GiB)
+- **Disk `D:\`:** `119.78 GB` free (`D:\models\Qwen3.5-9B-Q4_K_M.gguf` `5.24 GB` present; no `Qwen3.5-35B-A3B` GGUF downloaded yet)
+- **`llama-server.exe`:** `version: 1.1.1-dev (build 13075, commit c0bdc415b)` (`--load-mode none`, `--n-cpu-moe`, `--fit off`, `--reasoning`, `--reasoning-format deepseek`, `--reasoning-budget`)
+
+### `qwen35_35b_a3b_think_32k` profile & reasoning streaming
+
+- Adds `qwen35_35b_a3b_think_32k` in `config/models.yaml` (`ctx_size: 32768`, `kv_cache: q8_0/q8_0`, `no_mmap: true`, `enable_thinking: true`, `max_output_tokens: 8192`, `thinking_budget_tokens: 4096`, `min_free_ram_mb: 11500`, `min_free_vram_mb: 6500`, `fallback_profile_id: qwen35_9b_q8_86k`).
+- Existing `qwen35_35b_a3b_iq4xs` (16K non-thinking) and `qwen35_9b_q8_*` profiles are unchanged.
+- `OpenAICompatProvider` parses `delta.reasoning_content` into `DeltaType.REASONING` (`ProviderDelta.reasoning_text`) without mixing thoughts into assistant `content`, and forwards `thinking_budget_tokens` only on local `llama.cpp` profiles when thinking is not disabled.
+- `Orchestrator` emits `reasoning.delta` WebSocket events separately from `token.delta`; `ChatTimeline.tsx` renders them in a collapsed `<details>` **Thinking** block.
+- `CookbookHarness._json()` continues passing `enable_thinking=False` and `response_schema` with `max_tokens=2048`.
+
+### Full EvidenceLens integration
+
+- **REST API** (`backend/api/routes/research.py`):
+  - `POST /api/research/verify` (`{"claim", "max_sources": 5, "depth": "fast|quick|standard|deep"}`)
+  - `POST /api/research/brief` (`{"topic", "depth": "fast|quick|standard|deep"}`)
+  - `GET /api/research/reports` (list persisted `data/artifacts/research_*.json` metadata)
+  - `GET /api/research/reports/{artifact_id}` (single-segment `commonpath`-validated, redacted read)
+- **CLI** (`backend/cli.py`):
+  - `python -m backend.cli research verify "<claim>" [--depth fast|quick|standard|deep] [--max-sources N]`
+  - `python -m backend.cli research brief "<topic>" [--depth fast|quick|standard|deep]`
+  - `python -m backend.cli research list`
+  - `python -m backend.cli research show <artifact_id>`
+  - `python -m backend.cli task init "<goal>" --project <path> --enable-research`
+- **Discord:** `/research <query> [mode: verify|brief] [depth: fast|standard]` (gated by `authorize_interaction`, chunked `< 1900` chars).
+- **Multi-agent & UI:** `config/agents.yaml` grants `research` pack to `researcher`; `ChatTimeline.tsx` renders compact citation cards (verdict badge, artifact ID, unverified-citation warnings, clickable primary source links) for `research.verify_claim` and `research.deep_brief`.
+- **Consistency guard:** Flags any URL, `PEP N`, or `RFC N` cited in `strongest_point` that is absent from retrieved `primary_sources` under `unverified_citations`.
+

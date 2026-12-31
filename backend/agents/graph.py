@@ -212,8 +212,18 @@ class AgentWorkflow:
         redaction, the fallback chain, the circuit breaker and the resource
         scheduler all apply exactly as they do for a single-agent run.
         """
-        request = ChatRequest(messages=messages, tools=tools)
+        profiles = getattr(self.orchestrator.gateway, "profiles", None) or {}
+        model_profile = profiles.get(profile_id)
+        request = ChatRequest(
+            messages=messages,
+            tools=tools,
+            max_tokens=getattr(model_profile, "max_output_tokens", None) or 2048,
+            thinking_budget_tokens=getattr(
+                model_profile, "thinking_budget_tokens", None
+            ),
+        )
         text_parts: list[str] = []
+        reasoning_parts: list[str] = []
         tool_calls: list[ToolCall] = []
         priority = self.orchestrator.run_priority(state.run_id)
         started = time.monotonic()
@@ -223,7 +233,14 @@ class AgentWorkflow:
         async for delta in self.orchestrator.gateway.stream_chat(
             profile_id, request, priority=priority
         ):
-            if delta.type is DeltaType.TEXT:
+            if delta.type is DeltaType.REASONING or (
+                delta.reasoning_text and not delta.text
+            ):
+                if delta.reasoning_text:
+                    if first_token_at is None:
+                        first_token_at = time.monotonic()
+                    reasoning_parts.append(delta.reasoning_text)
+            elif delta.type is DeltaType.TEXT:
                 if first_token_at is None:
                     first_token_at = time.monotonic()
                 text_parts.append(delta.text)
@@ -251,7 +268,7 @@ class AgentWorkflow:
                 completion_tokens=(
                     provider_completion_tokens
                     if provider_completion_tokens is not None
-                    else estimate_tokens(text)
+                    else estimate_tokens(text + "".join(reasoning_parts))
                 ),
                 ttft_ms=int((first_token_at - started) * 1000)
                 if first_token_at is not None

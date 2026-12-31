@@ -729,7 +729,16 @@ class Orchestrator:
             skills=skills,
             context_length=window,
         )
-        request = ChatRequest(messages=messages, tools=tools)
+        profiles = getattr(self.gateway, "profiles", None) or {}
+        profile = profiles.get(state.profile_id)
+        max_tokens = getattr(profile, "max_output_tokens", None) or 2048
+        thinking_budget = getattr(profile, "thinking_budget_tokens", None)
+        request = ChatRequest(
+            messages=messages,
+            tools=tools,
+            max_tokens=max_tokens,
+            thinking_budget_tokens=thinking_budget,
+        )
         if state.context_limit or window == 16384:
             # Reserve response space even when a recent tool produced a large payload.
             budget = window - estimate_tool_schema_tokens(tools) - request.max_tokens - 256
@@ -745,6 +754,7 @@ class Orchestrator:
             request.messages = messages
 
         text_parts: list[str] = []
+        reasoning_parts: list[str] = []
         tool_calls: list[ToolCall] = []
         priority = self._run_priorities.get(state.run_id, Priority.P1_INTERACTIVE)
         # Phase 7 — the telemetry of this model turn.  The time-to-first-token
@@ -758,7 +768,16 @@ class Orchestrator:
         async for delta in self.gateway.stream_chat(
             state.profile_id, request, priority=priority
         ):
-            if delta.type is DeltaType.TEXT:
+            if delta.type is DeltaType.REASONING or (
+                delta.reasoning_text and not delta.text
+            ):
+                chunk = delta.reasoning_text or ""
+                if chunk:
+                    if first_token_at is None:
+                        first_token_at = time.monotonic()
+                    reasoning_parts.append(chunk)
+                    await self.emit(state, EventType.REASONING_DELTA, {"text": chunk})
+            elif delta.type is DeltaType.TEXT:
                 if first_token_at is None:
                     first_token_at = time.monotonic()
                 text_parts.append(delta.text)
@@ -775,6 +794,7 @@ class Orchestrator:
                     provider_completion_tokens = delta.completion_tokens
 
         text = "".join(text_parts)
+        reasoning_text = "".join(reasoning_parts)
         self._record_model_telemetry(
             state,
             prompt_tokens=(
@@ -785,7 +805,7 @@ class Orchestrator:
             completion_tokens=(
                 provider_completion_tokens
                 if provider_completion_tokens is not None
-                else estimate_tokens(text)
+                else estimate_tokens(text + reasoning_text)
             ),
             ttft_ms=int((first_token_at - started) * 1000)
             if first_token_at is not None

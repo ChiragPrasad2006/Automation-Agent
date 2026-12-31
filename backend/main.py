@@ -28,6 +28,7 @@ from backend.api.routes import desktop as desktop_routes
 from backend.api.routes import automations as automations_routes
 from backend.api.routes import mcp as mcp_routes
 from backend.api.routes import memory as memory_routes
+from backend.api.routes import research as research_routes
 from backend.api.routes import settings as settings_routes
 from backend.api.routes import skills as skills_routes
 from backend.api.ws import router as ws_router
@@ -126,9 +127,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # Phase 8 — native web search/fetch (PACK_WEB) & Tree-sitter code intel (PACK_CORE).
         register_web_tools(registry, cache_db_path=db_path.parent / "web_cache.db")
         register_code_intel_tools(registry)
-        register_research_tools(
-            registry, ResearchTools(resolved, secret_store, redactor, db_path.parent / "artifacts")
+        research_tools = ResearchTools(
+            resolved, secret_store, redactor, db_path.parent / "artifacts"
         )
+        register_research_tools(registry, research_tools)
         # Phase 7 — the per-run telemetry.
         telemetry_recorder = TelemetryRecorder(repository)
 
@@ -212,6 +214,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.memory_manager = memory_manager
         app.state.secret_store = secret_store
         app.state.telemetry_recorder = telemetry_recorder
+        app.state.research_tools = research_tools
         app.state.harness = CookbookHarness(
             orchestrator=orchestrator, repository=repository, scheduler=automation_scheduler,
             artifact_dir=db_path.parent / "artifacts",
@@ -307,6 +310,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # vault, the telemetry and the configuration import/export.
     app.include_router(agents_routes.router)
     app.include_router(memory_routes.router)
+    app.include_router(research_routes.router)
     app.include_router(settings_routes.router)
     app.include_router(ws_router)
     return app

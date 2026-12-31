@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -22,6 +25,7 @@ from backend.tools.registry import TIER_AUTO, ToolRegistry
 PROVIDER_KEYS = (
     "NVIDIA_NIM_API_KEY",
     "OPENROUTER_API_KEY",
+    "GEMINI_API_KEY",
     "EXA_API_KEY",
     "TAVILY_API_KEY",
 )
@@ -31,17 +35,102 @@ SETUP = (
 )
 UNTRUSTED = {"untrusted_external_data": True}
 
+_ARTIFACT_ID_RE = re.compile(r"^research_[A-Za-z0-9_-]{1,64}$")
+_URL_RE = re.compile(r"https?://[^\s<>\"')\]]+")
+_PEP_RE = re.compile(r"\bPEP[\s-]?(\d{1,5})\b", re.IGNORECASE)
+_RFC_RE = re.compile(r"\bRFC[\s-]?(\d{1,5})\b", re.IGNORECASE)
+
+ResearchDepth = Literal["fast", "quick", "standard", "deep"]
+
+
+def normalize_depth(depth: str) -> str:
+    """Map CLI/UI 'fast' alias onto EvidenceLens ResearchMode.QUICK."""
+    value = str(depth or "standard").strip().lower()
+    if value == "fast":
+        return "quick"
+    if value in {"quick", "standard", "deep"}:
+        return value
+    raise ValueError(f"Unsupported research depth: {depth!r}")
+
+
+def _domain_of(url: str) -> str:
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
+    return host[4:] if host.startswith("www.") else host
+
+
+def _source_detail(item: Any) -> dict[str, str] | None:
+    if isinstance(item, dict):
+        url = str(item.get("url") or item.get("source_url") or "").strip()
+        if not url:
+            return None
+        title = str(item.get("title") or "").strip() or _domain_of(url) or url
+        domain = str(item.get("domain") or "").strip() or _domain_of(url)
+        return {"title": title[:200], "url": url, "domain": domain[:120]}
+    url = str(item or "").strip()
+    if not url:
+        return None
+    domain = _domain_of(url)
+    return {"title": domain or url[:120], "url": url, "domain": domain[:120]}
+
+
+def _find_unverified_citations(
+    strongest_point: str, primary_sources: list[str]
+) -> list[str]:
+    """Flag URLs, PEPs, or RFCs mentioned in strongest_point absent from primary_sources."""
+    if not strongest_point:
+        return []
+    normalized_sources = [str(u).rstrip("/.,;:").lower() for u in primary_sources]
+    unverified: list[str] = []
+
+    def _source_matches_url(candidate: str) -> bool:
+        norm = candidate.rstrip("/.,;:").lower()
+        return any(src == norm or src.startswith(norm) or norm.startswith(src) for src in normalized_sources)
+
+    for match in _URL_RE.finditer(strongest_point):
+        url = match.group(0).rstrip(".,;:)")
+        if not _source_matches_url(url) and url not in unverified:
+            unverified.append(url)
+
+    for match in _PEP_RE.finditer(strongest_point):
+        num = match.group(1)
+        label = f"PEP {num}"
+        padded = num.zfill(4)
+        if not any(
+            f"pep-{padded}" in src
+            or f"pep-{num}" in src
+            or f"pep{padded}" in src
+            or f"pep{num}" in src
+            for src in normalized_sources
+        ):
+            if label not in unverified:
+                unverified.append(label)
+
+    for match in _RFC_RE.finditer(strongest_point):
+        num = match.group(1)
+        label = f"RFC {num}"
+        if not any(
+            f"rfc{num}" in src or f"rfc-{num}" in src for src in normalized_sources
+        ):
+            if label not in unverified:
+                unverified.append(label)
+
+    return unverified
+
 
 class VerifyClaim(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     claim: str = Field(min_length=1, max_length=2000)
     max_sources: int = Field(default=5, ge=1, le=5)
+    depth: ResearchDepth = "standard"
 
 
 class DeepBrief(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     topic: str = Field(min_length=1, max_length=2000)
-    depth: Literal["quick", "standard", "deep"] = "standard"
+    depth: ResearchDepth = "standard"
 
 
 def compact_report(
@@ -51,44 +140,146 @@ def compact_report(
     judge = (report.get("judge_result") or {}).get("verdict") or {}
     gate = report.get("gate_result") or {}
     fast = (report.get("fast_result") or {}).get("brief")
-    sources = list(report.get("primary_sources") or [])
+    raw_sources = list(report.get("primary_sources") or [])
+    sources: list[str] = []
+    source_details: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+
+    def _add_source(item: Any) -> None:
+        detail = _source_detail(item)
+        if detail and detail["url"] not in seen_urls:
+            seen_urls.add(detail["url"])
+            sources.append(detail["url"])
+            source_details.append(detail)
+
+    for item in raw_sources:
+        _add_source(item)
+
     findings = report.get("key_findings") or []
     findings = [findings] if isinstance(findings, str) else list(findings)
     if judge.get("winning_side_summary"):
         findings.insert(0, judge["winning_side_summary"])
+
+    claims: list[dict[str, Any]] = []
+    caveats: list[str] = []
+    strongest_point = str(report.get("strongest_point") or "").strip()
+
     for brief in (fast, gate.get("pro_brief"), gate.get("con_brief")):
-        for claim in (brief or {}).get("verified_claims", []):
-            if claim.get("source_tier") == "TIER_1_PRIMARY" and claim.get("source_url"):
-                sources.append(claim["source_url"])
-            if claim.get("claim_text"):
-                findings.append(claim["claim_text"])
-        if not findings and (brief or {}).get("strongest_point"):
+        if not brief:
+            continue
+        if not strongest_point and brief.get("strongest_point"):
+            strongest_point = str(brief["strongest_point"]).strip()
+        for lim in brief.get("acknowledged_limitations") or []:
+            text = str(lim).strip()
+            if text and text not in caveats:
+                caveats.append(text[:300])
+        for claim in brief.get("verified_claims") or []:
+            url = str(claim.get("source_url") or "").strip()
+            if claim.get("source_tier") == "TIER_1_PRIMARY" and url:
+                _add_source(
+                    {
+                        "url": url,
+                        "title": claim.get("source_title") or claim.get("title") or "",
+                    }
+                )
+            claim_text = str(claim.get("claim_text") or "").strip()
+            if claim_text:
+                findings.append(claim_text)
+                claims.append(
+                    {
+                        "claim": claim_text[:300],
+                        "verdict": str(
+                            claim.get("verdict")
+                            or (
+                                "VERIFIED"
+                                if claim.get("quote_verified")
+                                else "SUPPORTED"
+                            )
+                        )[:40],
+                        "confidence": (
+                            claim["confidence"]
+                            if isinstance(claim.get("confidence"), (int, float))
+                            and 0 <= claim["confidence"] <= 1
+                            else None
+                        ),
+                        "source_urls": [url] if url else [],
+                    }
+                )
+        if not findings and brief.get("strongest_point"):
             findings.append(brief["strongest_point"])
+
+    for gap in judge.get("open_gaps") or []:
+        text = str(gap).strip()
+        if text and text not in caveats:
+            caveats.append(text[:300])
+
+    if isinstance(report.get("claims"), list) and not claims:
+        for item in report["claims"][:5]:
+            if isinstance(item, dict):
+                claims.append(
+                    {
+                        "claim": str(item.get("claim") or item.get("claim_text") or "")[:300],
+                        "verdict": str(item.get("verdict") or "UNKNOWN")[:40],
+                        "confidence": (
+                            item["confidence"]
+                            if isinstance(item.get("confidence"), (int, float))
+                            and 0 <= item["confidence"] <= 1
+                            else None
+                        ),
+                        "source_urls": [
+                            str(u) for u in (item.get("source_urls") or []) if u
+                        ][:3],
+                    }
+                )
+    if isinstance(report.get("caveats"), list):
+        for item in report["caveats"]:
+            text = str(item).strip()
+            if text and text not in caveats:
+                caveats.append(text[:300])
+
     confidence = judge.get("confidence", report.get("confidence"))
     verdict = (
         judge.get("outcome") or report.get("verdict") or ("FAST" if fast else "UNKNOWN")
     )
-    result = {
+    unverified = _find_unverified_citations(strongest_point, sources)
+
+    result: dict[str, Any] = {
         **UNTRUSTED,
         "artifact_id": artifact_id,
         "verdict": str(verdict)[:100],
         "confidence": confidence
         if isinstance(confidence, (float, int)) and 0 <= confidence <= 1
         else None,
-        "primary_sources": list(dict.fromkeys(str(url) for url in sources if url))[
-            :limit
-        ],
+        "primary_sources": sources[:limit],
+        "primary_source_details": source_details[:limit],
         "key_findings": [str(item)[:500] for item in findings[:5]],
+        "claims": claims[:5],
+        "strongest_point": strongest_point[:500],
+        "caveats": caveats[:5],
+        "unverified_citations": unverified[:10],
     }
     # Enforce the limit on the actual serialized envelope, including JSON escapes.
     while len(json.dumps(result)) >= 4000:
-        findings, sources = result["key_findings"], result["primary_sources"]
-        if len(findings) > 1:
-            findings.pop()
-        elif sources:
-            sources.pop()
+        if result["claims"]:
+            result["claims"].pop()
+        elif result["caveats"]:
+            result["caveats"].pop()
+        elif result["primary_source_details"]:
+            result["primary_source_details"].pop()
+        elif result["strongest_point"]:
+            result["strongest_point"] = ""
+        elif result["unverified_citations"]:
+            result["unverified_citations"].pop()
+        elif len(result["key_findings"]) > 1:
+            result["key_findings"].pop()
+        elif result["primary_sources"]:
+            result["primary_sources"].pop()
+        elif result["key_findings"]:
+            result["key_findings"][0] = result["key_findings"][0][
+                : len(result["key_findings"][0]) // 2
+            ]
         else:
-            findings[0] = findings[0][: len(findings[0]) // 2]
+            break
     return result
 
 
@@ -128,15 +319,83 @@ class ResearchTools:
         self.redactor = redactor
         self.artifact_dir = artifact_dir
 
-    async def verify_claim(self, claim: str, max_sources: int = 5) -> dict[str, Any]:
+    async def verify_claim(
+        self, claim: str, max_sources: int = 5, depth: str = "standard"
+    ) -> dict[str, Any]:
         return await self._run(
             "Verify this claim against primary sources: " + claim,
-            "standard",
+            normalize_depth(depth),
             max_sources,
         )
 
     async def deep_brief(self, topic: str, depth: str = "standard") -> dict[str, Any]:
-        return await self._run(topic, depth, 5)
+        return await self._run(topic, normalize_depth(depth), 5)
+
+    def _safe_artifact_path(self, artifact_id: str) -> Path:
+        if not _ARTIFACT_ID_RE.fullmatch(str(artifact_id or "")):
+            raise ValueError("Invalid research artifact ID")
+        root = self.artifact_dir.resolve()
+        candidate = (root / f"{artifact_id}.json").resolve()
+        if os.path.commonpath([str(root), str(candidate)]) != str(root):
+            raise ValueError("Research artifact path escapes artifact directory")
+        return candidate
+
+    def list_reports(self, limit: int = 50) -> list[dict[str, Any]]:
+        """List persisted research_*.json artifacts (metadata only, redacted)."""
+        if not self.artifact_dir.is_dir():
+            return []
+        files = sorted(
+            (
+                p
+                for p in self.artifact_dir.glob("research_*.json")
+                if p.is_file() and not p.is_symlink() and _ARTIFACT_ID_RE.fullmatch(p.stem)
+            ),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )[: max(1, min(limit, 200))]
+        entries: list[dict[str, Any]] = []
+        for path in files:
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    continue
+                brief = compact_report(raw, path.stem, 5)
+                stat = path.stat()
+                entries.append(
+                    self.redactor.redact_value(
+                        {
+                            "artifact_id": path.stem,
+                            "verdict": brief["verdict"],
+                            "confidence": brief["confidence"],
+                            "primary_source_count": len(brief["primary_sources"]),
+                            "unverified_citations": brief["unverified_citations"],
+                            "created_at": datetime.fromtimestamp(
+                                stat.st_mtime, tz=timezone.utc
+                            ).isoformat(),
+                            **UNTRUSTED,
+                        }
+                    )
+                )
+            except (OSError, ValueError, TypeError):
+                continue
+        return entries
+
+    def get_report(self, artifact_id: str) -> dict[str, Any]:
+        """Read a single persisted research report safely and redact secrets."""
+        path = self._safe_artifact_path(artifact_id)
+        if not path.is_file() or path.is_symlink():
+            raise FileNotFoundError(f"Unknown research report: {artifact_id}")
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("Invalid research report payload")
+        report = self.redactor.redact_value(raw)
+        brief = compact_report(report, artifact_id, 5)
+        return {
+            **report,
+            "artifact_id": artifact_id,
+            "summary": brief,
+            **UNTRUSTED,
+        }
 
     async def _run(self, query: str, depth: str, limit: int) -> dict[str, Any]:
         path = self.settings.research_agent_path.strip()
@@ -218,7 +477,13 @@ class ResearchTools:
                 brief = compact_report(report, artifact_id, limit)
                 self.artifact_dir.mkdir(parents=True, exist_ok=True)
                 payload = json.dumps(
-                    {**report, **UNTRUSTED}, ensure_ascii=False, allow_nan=False
+                    {
+                        **report,
+                        "unverified_citations": brief["unverified_citations"],
+                        **UNTRUSTED,
+                    },
+                    ensure_ascii=False,
+                    allow_nan=False,
                 )
                 with (self.artifact_dir / f"{artifact_id}.json").open("xb") as f:
                     f.write(payload.encode("utf-8"))

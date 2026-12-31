@@ -39,6 +39,8 @@ class OpenAICompatProvider(ModelProvider):
         is_local: bool = True,
         extra_headers: dict[str, str] | None = None,
         enable_thinking: bool | None = None,
+        max_output_tokens: int | None = None,
+        thinking_budget_tokens: int | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
@@ -47,6 +49,8 @@ class OpenAICompatProvider(ModelProvider):
         self.is_local = is_local
         self.extra_headers = extra_headers or {}
         self.enable_thinking = enable_thinking
+        self.max_output_tokens = max_output_tokens
+        self.thinking_budget_tokens = thinking_budget_tokens
 
     @property
     def endpoint(self) -> str:
@@ -112,12 +116,17 @@ class OpenAICompatProvider(ModelProvider):
 
     async def stream_chat(self, request: ChatRequest) -> AsyncIterator[ProviderDelta]:
         name_map = ToolNameMap.from_request(request)
+        effective_max_tokens = (
+            request.max_tokens
+            if "max_tokens" in request.model_fields_set
+            else (self.max_output_tokens or request.max_tokens)
+        )
         body: dict[str, Any] = {
             "model": request.model or self.model,
             "messages": self._message_payload(request.messages, mapper=name_map),
             "stream": True,
             "temperature": request.temperature,
-            "max_tokens": request.max_tokens,
+            "max_tokens": effective_max_tokens,
         }
         effective_thinking = (
             request.enable_thinking
@@ -128,6 +137,13 @@ class OpenAICompatProvider(ModelProvider):
             self.is_local or self.enable_thinking is not None
         ):
             body["chat_template_kwargs"] = {"enable_thinking": effective_thinking}
+        effective_budget = (
+            request.thinking_budget_tokens
+            if request.thinking_budget_tokens is not None
+            else self.thinking_budget_tokens
+        )
+        if self.is_local and effective_thinking is not False and effective_budget is not None:
+            body["thinking_budget_tokens"] = effective_budget
         if request.response_schema is not None and self.is_local:
             body["response_format"] = {
                 "type": "json_schema",
@@ -171,6 +187,11 @@ class OpenAICompatProvider(ModelProvider):
                             completion_tokens = int(usage["completion_tokens"])
                     for choice in chunk.get("choices", []):
                         delta = choice.get("delta") or {}
+                        reasoning = delta.get("reasoning_content")
+                        if reasoning:
+                            yield ProviderDelta(
+                                type=DeltaType.REASONING, reasoning_text=reasoning
+                            )
                         text = delta.get("content")
                         if text:
                             yield ProviderDelta(type=DeltaType.TEXT, text=text)

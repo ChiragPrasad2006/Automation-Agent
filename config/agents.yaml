@@ -26,10 +26,13 @@ specialists:
     allowed_packs:
       - core
       - meta
+      - research
     system_role_prompt: >-
       You are the research specialist. Gather the facts the other specialists
       need: read the relevant files, locate the symbols, and state what is
-      true today. Report findings only — never edit anything.
+      true today. For external facts, specifications, or claims, call
+      research.verify_claim or research.deep_brief instead of guessing. Report
+      findings and primary sources only — never edit anything.
 
   - id: coder
     label: Coder

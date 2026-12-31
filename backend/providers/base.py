@@ -96,6 +96,7 @@ class ToolSchema(BaseModel):
 
 class DeltaType(str, Enum):
     TEXT = "text"
+    REASONING = "reasoning"
     TOOL_CALL = "tool_call"
     DONE = "done"
 
@@ -105,6 +106,7 @@ class ProviderDelta(BaseModel):
 
     type: DeltaType = DeltaType.TEXT
     text: str = ""
+    reasoning_text: str = ""
     tool_call: ToolCall | None = None
     finish_reason: str | None = None
     prompt_tokens: int | None = None
@@ -120,6 +122,7 @@ class ChatRequest(BaseModel):
     temperature: float = 0.7
     max_tokens: int = 2048
     enable_thinking: bool | None = None
+    thinking_budget_tokens: int | None = None
     response_schema: dict[str, Any] | None = None
 
 

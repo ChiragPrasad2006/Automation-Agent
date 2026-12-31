@@ -89,7 +89,7 @@ async def test_vault_start_stop_and_private_slash_registration(tmp_path, monkeyp
     assert {
         c.name
         for c in client.tree.get_commands(guild=__import__("discord").Object(id=22))
-    } == {"status", "kill", "run", "task", "cron", "approvals"}
+    } == {"status", "kill", "run", "task", "cron", "approvals", "research"}
     closed = asyncio.Event()
     fake = SimpleNamespace(
         start=AsyncMock(side_effect=lambda token: closed.wait()),

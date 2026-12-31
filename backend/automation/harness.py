@@ -23,9 +23,11 @@ from backend.execution.command_runner import cancellable_command
 from backend.providers.base import ChatRequest, DeltaType
 from backend.providers.resource_scheduler import Priority, ResourceDeferred
 from backend.security.policy import TIER_MODIFY, PermissionManager
+from backend.tools.packs import PACK_RESEARCH
 
 DEFAULT_REVIEWER = "ofm_deepseek_v41_flash"
 WRITES = {"filesystem.create_file", "filesystem.edit_file"}
+RESEARCH_TOOLS = {"research.verify_claim", "research.deep_brief"}
 ALLOWED = WRITES | {
     "project.get_info",
     "filesystem.read_file",
@@ -77,6 +79,7 @@ class Options(StrictModel):
     max_steps: int = Field(default=12, ge=1, le=12)
     max_repair_cycles: int = Field(default=2, ge=1, le=2)
     pytest: bool = False
+    enable_research: bool = False
     expected_files: list[Text] = Field(default_factory=list, max_length=32)
 
 
@@ -183,7 +186,7 @@ class CookbookHarness:
             raise KeyError("Unknown project")
         return project
 
-    def _policy(self, project: dict, pytest: bool):
+    def _policy(self, project: dict, pytest: bool, enable_research: bool = False):
         policy = PermissionManager(
             project_overrides=project.get("permissions")
         ).resolve()
@@ -191,8 +194,9 @@ class CookbookHarness:
             raise PermissionError("Project denies tests.run")
         if WRITES <= policy.denied:
             raise PermissionError("Project denies file changes")
+        allowed = ALLOWED | (RESEARCH_TOOLS if enable_research else set())
         policy.auto_approve.clear()
-        policy.denied.update(set(self.orchestrator.registry.names()) - ALLOWED)
+        policy.denied.update(set(self.orchestrator.registry.names()) - allowed)
         policy.denied.add("memory.propose_fact")
         for name in WRITES:
             policy.tool_tiers[name] = max(TIER_MODIFY, policy.tier_of(name))
@@ -241,7 +245,7 @@ class CookbookHarness:
             raise ValueError("Unknown worker profile")
         self._reviewer(settings)
         project_row = await self._project(project, register=True)
-        self._policy(project_row, settings.pytest)
+        self._policy(project_row, settings.pytest, settings.enable_research)
         goal = TypeAdapter(Text).validate_python(goal)
         plan = PLAN.validate_json(
             await self._json(
@@ -356,7 +360,10 @@ class CookbookHarness:
         )
         if state.automation is None:
             raise RuntimeError("Missing harness execution policy")
-        state.automation.allowed_tools = sorted(ALLOWED)
+        allowed = ALLOWED | (RESEARCH_TOOLS if rubric.enable_research else set())
+        state.automation.allowed_tools = sorted(allowed)
+        if rubric.enable_research and PACK_RESEARCH not in state.enabled_packs:
+            state.enabled_packs = sorted({*state.enabled_packs, PACK_RESEARCH})
         # Scheduled approvals are reconciled by their automation_runs parent.
         if mode != "scheduled":
             state.automation.harness_task_id = ws.folder.name
@@ -473,7 +480,7 @@ class CookbookHarness:
         if not task or task.status in {"cancelled", "escalated"}:
             return _status(ws, rubric, tasks)
         project = await self._project(rubric.project_id)
-        policy = self._policy(project, rubric.pytest)
+        policy = self._policy(project, rubric.pytest, rubric.enable_research)
         if task.status in {"running", "waiting_approval"} or task.review_pending:
             state = await self.repository.load_agent_state(task.run_id)
             if (

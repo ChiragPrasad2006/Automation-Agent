@@ -66,6 +66,18 @@ class OperatorService:
         result = await harness.run_all(task["task_id"])
         return {key: result[key] for key in ("task_id", "status", "summary", "run_id")}
 
+    async def research(
+        self, query: str, mode: str = "verify", depth: str = "fast"
+    ) -> dict[str, Any]:
+        tools = getattr(self.state, "research_tools", None)
+        if tools is None:
+            return {"untrusted_external_data": True, "error": "EvidenceLens is not configured."}
+        selected_mode = str(mode or "verify").strip().lower()
+        selected_depth = str(depth or "fast").strip().lower()
+        if selected_mode == "brief":
+            return await tools.deep_brief(query, depth=selected_depth)
+        return await tools.verify_claim(query, depth=selected_depth)
+
     async def cron(self, action: str, job_id: str = "") -> dict[str, Any]:
         scheduler = self.state.automation_scheduler
         if action == "list":

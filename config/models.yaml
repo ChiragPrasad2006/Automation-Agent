@@ -203,6 +203,25 @@ profiles:
   min_free_ram_mb: 11500
   min_free_vram_mb: 5500
   fallback_profile_id: qwen35_9b_q8_86k
+- id: qwen35_35b_a3b_think_32k
+  label: Qwen3.5 35B A3B IQ4_XS · Thinking · 32K
+  kind: llama
+  is_local: true
+  model_path_env: LOCAL_MOE_GGUF_PATH
+  server_path_env: LLAMA_SERVER_PATH
+  args: [-ngl, '99', --n-cpu-moe, '34', -t, '8', -ctk, q8_0, -ctv, q8_0,
+         -fa, 'on', -np, '1', -c, '32768', -ub, '2048', --jinja, --fit, 'off',
+         --reasoning, 'on', --reasoning-format, deepseek, --reasoning-budget, '4096',
+         --temp, '0.6', --top-p, '0.95', --top-k, '20', --min-p, '0.0']
+  ctx_size: 32768
+  kv_cache: q8_0/q8_0
+  no_mmap: true
+  enable_thinking: true
+  max_output_tokens: 8192
+  thinking_budget_tokens: 4096
+  min_free_ram_mb: 11500
+  min_free_vram_mb: 6500
+  fallback_profile_id: qwen35_9b_q8_86k
 - id: glm47_flash_iq4xs
   label: GLM 4.7 Flash IQ4_XS (RAM offload, 16K)
   kind: llama

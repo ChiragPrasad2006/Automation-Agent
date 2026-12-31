@@ -44,6 +44,8 @@ class ModelProfile(BaseModel):
     kv_cache: str | None = None
     no_mmap: bool = False
     enable_thinking: bool | None = None
+    max_output_tokens: int | None = Field(default=None, ge=1)
+    thinking_budget_tokens: int | None = Field(default=None, ge=0)
     min_free_ram_mb: int = Field(default=0, ge=0)
     min_free_vram_mb: int = Field(default=0, ge=0)
     fallback_profile_id: str = ""
@@ -331,6 +333,8 @@ def load_profiles(settings: Settings) -> dict[str, ModelProfile]:
             kv_cache=entry.get("kv_cache"),
             no_mmap=entry.get("no_mmap", False),
             enable_thinking=entry.get("enable_thinking"),
+            max_output_tokens=entry.get("max_output_tokens"),
+            thinking_budget_tokens=entry.get("thinking_budget_tokens"),
             min_free_ram_mb=entry.get("min_free_ram_mb", 0),
             min_free_vram_mb=entry.get("min_free_vram_mb", 0),
             fallback_profile_id=entry.get("fallback_profile_id", ""),

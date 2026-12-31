@@ -393,6 +393,9 @@ class DiscordBot:
                 result = await operator.run(**kwargs)
             elif command_name == "task":
                 result = await operator.task(**kwargs)
+            elif command_name == "research":
+                raw_result = await operator.research(**kwargs)
+                result = self._format_research_result(raw_result)
             else:
                 result = {"error": "Unknown command"}
             message = self._redact(result)
@@ -402,6 +405,37 @@ class DiscordBot:
         chunks = self._chunks(message) or ["Done"]
         for chunk in chunks:
             await interaction.followup.send(chunk, ephemeral=True)
+
+    @staticmethod
+    def _format_research_result(result: Any) -> Any:
+        """Render a compact Discord-friendly EvidenceLens summary."""
+        if not isinstance(result, dict):
+            return result
+        if result.get("error"):
+            return f"Research error: {result['error']}"
+        lines = [f"Verdict: {result.get('verdict', 'UNKNOWN')}"]
+        conf = result.get("confidence")
+        if isinstance(conf, (int, float)):
+            lines[0] += f" (confidence {conf:.2f})"
+        artifact = result.get("artifact_id")
+        if artifact:
+            lines.append(f"Artifact: {artifact}")
+        findings = result.get("key_findings") or []
+        if findings:
+            lines.append("Key findings:")
+            for item in findings[:4]:
+                lines.append(f"- {str(item)[:320]}")
+        unverified = result.get("unverified_citations") or []
+        if unverified:
+            lines.append(
+                f"Warning — unverified citations: {', '.join(str(c) for c in unverified[:6])}"
+            )
+        sources = result.get("primary_sources") or []
+        if sources:
+            lines.append("Primary sources:")
+            for url in sources[:5]:
+                lines.append(f"- {url}")
+        return "\n".join(lines)
 
     def _make_client(self) -> Any:
         import discord
@@ -467,5 +501,20 @@ class DiscordBot:
         )
         async def approvals(interaction):
             await bot.command(interaction, "approvals")
+
+        @client.tree.command(
+            name="research",
+            description="Run EvidenceLens claim verification or brief",
+            guild=guild,
+        )
+        async def research(
+            interaction,
+            query: str,
+            mode: Literal["verify", "brief"] = "verify",
+            depth: Literal["fast", "standard"] = "fast",
+        ):
+            await bot.command(
+                interaction, "research", query=query, mode=mode, depth=depth
+            )
 
         return client

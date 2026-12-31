@@ -116,6 +116,8 @@ class ProviderRouter:
                 model=profile.model or profile.id,
                 is_local=True,
                 enable_thinking=profile.enable_thinking,
+                max_output_tokens=profile.max_output_tokens,
+                thinking_budget_tokens=profile.thinking_budget_tokens,
             )
         elif profile.kind.value == "gemini":
             provider = GeminiProvider(
@@ -128,6 +130,8 @@ class ProviderRouter:
                 model=profile.model,
                 is_local=profile.is_local,
                 enable_thinking=profile.enable_thinking,
+                max_output_tokens=profile.max_output_tokens,
+                thinking_budget_tokens=profile.thinking_budget_tokens,
             )
         self._providers[profile.id] = provider
         return provider
@@ -244,7 +248,7 @@ class ModelGateway:
                 stream = provider.stream_chat(prepared)
                 try:
                     async for delta in stream:
-                        if delta.type.value in {"text", "tool_call"}:
+                        if delta.type.value in {"text", "tool_call", "reasoning"}:
                             emitted = True
                         yield delta
                 finally:

@@ -42,9 +42,36 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run project tests in the isolated worktree",
     )
+    init.add_argument(
+        "--enable-research",
+        action="store_true",
+        help="Enable EvidenceLens research tools in the harness worker",
+    )
     init.add_argument("--expect", dest="expected_files", action="append", default=[])
     for action in ("run", "step", "status"):
         task.add_parser(action).add_argument("id", type=_identifier)
+    research = commands.add_parser("research").add_subparsers(
+        dest="action", required=True
+    )
+    verify = research.add_parser("verify", help="Verify a claim with EvidenceLens")
+    verify.add_argument("claim")
+    verify.add_argument(
+        "--depth",
+        choices=["fast", "quick", "standard", "deep"],
+        default="standard",
+    )
+    verify.add_argument("--max-sources", type=int, default=5)
+    brief = research.add_parser("brief", help="Generate a cited EvidenceLens brief")
+    brief.add_argument("topic")
+    brief.add_argument(
+        "--depth",
+        choices=["fast", "quick", "standard", "deep"],
+        default="standard",
+    )
+    research.add_parser("list", help="List persisted research reports")
+    research.add_parser("show", help="Show a persisted research report").add_argument(
+        "artifact_id", type=_identifier
+    )
     for name, actions in (
         ("cron", ("pause", "resume", "run")),
         ("approvals", ("approve", "reject")),
@@ -70,6 +97,7 @@ def dispatch(args: argparse.Namespace, client: httpx.Client) -> httpx.Response:
                     "profile_id": args.profile_id,
                     "review_profile": args.review_profile,
                     "pytest": args.pytest,
+                    "enable_research": args.enable_research,
                     "expected_files": args.expected_files,
                 },
             )
@@ -77,6 +105,24 @@ def dispatch(args: argparse.Namespace, client: httpx.Client) -> httpx.Response:
         if args.action == "status":
             return client.get(base + "/status")
         return client.post(base + ("/run-all" if args.action == "run" else "/step"))
+    if args.command == "research":
+        if args.action == "verify":
+            return client.post(
+                "/api/research/verify",
+                json={
+                    "claim": args.claim,
+                    "max_sources": args.max_sources,
+                    "depth": args.depth,
+                },
+            )
+        if args.action == "brief":
+            return client.post(
+                "/api/research/brief",
+                json={"topic": args.topic, "depth": args.depth},
+            )
+        if args.action == "list":
+            return client.get("/api/research/reports")
+        return client.get(f"/api/research/reports/{args.artifact_id}")
     if args.command == "cron":
         if args.action == "list":
             return client.get("/api/automations/jobs")

@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 class EventType(str, Enum):
     RUN_STARTED = "run.started"
     STEP_STARTED = "step.started"
+    REASONING_DELTA = "reasoning.delta"
     TOKEN_DELTA = "token.delta"
     TOOL_PROPOSED = "tool.proposed"
     APPROVAL_REQUIRED = "approval.required"

@@ -82,6 +82,7 @@ interface AgentState {
   approvalBusy: boolean
   switchingProfile: boolean
   streamingText: string
+  streamingReasoning: string
   error: string | null
   modelError: string | null
   clearError: () => void
@@ -238,12 +239,14 @@ function flushStreamingToTimeline(
   timeline: TimelineEntry[],
   streamingText: string,
   runId: string,
+  streamingReasoning = '',
 ): TimelineEntry[] {
-  if (!streamingText) return timeline
+  if (!streamingText && !streamingReasoning) return timeline
   return appendEntry(timeline, {
     id: `assistant-${runId}-${nextSeq()}`,
     role: 'assistant',
     content: streamingText,
+    ...(streamingReasoning ? { reasoning: streamingReasoning } : {}),
     toolCards: [],
   })
 }
@@ -379,6 +382,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   approvalBusy: false,
   switchingProfile: false,
   streamingText: '',
+  streamingReasoning: '',
   error: null,
   modelError: null,
   clearError: () => set({ error: null }),
@@ -508,6 +512,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       pendingApproval: null,
       approvalBusy: false,
       streamingText: '',
+      streamingReasoning: '',
       enabledPacks: session?.enabled_packs ?? [],
       loadedSkills: session?.loaded_skills ?? [],
       contextPreview: null,
@@ -590,6 +595,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         { id: `local-${Date.now()}-${nextSeq()}`, role: 'user', content: trimmed, toolCards: [] },
       ],
       streamingText: '',
+      streamingReasoning: '',
       error: null,
       modelError: activeProfile && !activeProfile.is_local ? null : state.modelError,
       specialistSteps: [],
@@ -1426,11 +1432,21 @@ function connectWs(sessionId: string, set: SetState, get: GetState): void {
 function handleEvent(event: AgentEvent, set: SetState, get: GetState): void {
   switch (event.type) {
     case 'run.started': {
-      set({ runId: event.run_id, runStatus: 'RUNNING', streamingText: '' })
+      set({
+        runId: event.run_id,
+        runStatus: 'RUNNING',
+        streamingText: '',
+        streamingReasoning: '',
+      })
       break
     }
     case 'step.started': {
       set({ runStatus: 'RUNNING' })
+      break
+    }
+    case 'reasoning.delta': {
+      const text = (event.payload.text as string) ?? ''
+      set((state) => ({ streamingReasoning: state.streamingReasoning + text }))
       break
     }
     case 'token.delta': {
@@ -1442,9 +1458,15 @@ function handleEvent(event: AgentEvent, set: SetState, get: GetState): void {
       const card = toolCardFromEvent(event)
       if (!card) break
       set((state) => {
-        const flushed = flushStreamingToTimeline(state.timeline, state.streamingText, event.run_id)
+        const flushed = flushStreamingToTimeline(
+          state.timeline,
+          state.streamingText,
+          event.run_id,
+          state.streamingReasoning,
+        )
         return {
           streamingText: '',
+          streamingReasoning: '',
           timeline: appendEntry(flushed, {
             id: card.id,
             role: 'tool',
@@ -1502,8 +1524,14 @@ function handleEvent(event: AgentEvent, set: SetState, get: GetState): void {
         arguments?: Record<string, unknown>
       }
       set((state) => ({
-        timeline: flushStreamingToTimeline(state.timeline, state.streamingText, event.run_id),
+        timeline: flushStreamingToTimeline(
+          state.timeline,
+          state.streamingText,
+          event.run_id,
+          state.streamingReasoning,
+        ),
         streamingText: '',
+        streamingReasoning: '',
         pendingApproval: {
           runId: event.run_id,
           toolName: toolCall.name ?? 'unknown',
@@ -1543,22 +1571,35 @@ function handleEvent(event: AgentEvent, set: SetState, get: GetState): void {
     }
     case 'run.completed': {
       const streamingText = get().streamingText
+      const streamingReasoning = get().streamingReasoning
       set((state) => ({
         runStatus: 'COMPLETED',
         pendingApproval: null,
-        timeline: flushStreamingToTimeline(state.timeline, streamingText, event.run_id),
+        timeline: flushStreamingToTimeline(
+          state.timeline,
+          streamingText,
+          event.run_id,
+          streamingReasoning,
+        ),
         streamingText: '',
+        streamingReasoning: '',
       }))
       void get().refreshVram()
       break
     }
     case 'run.failed': {
       set((state) => {
-        const flushed = flushStreamingToTimeline(state.timeline, state.streamingText, event.run_id)
+        const flushed = flushStreamingToTimeline(
+          state.timeline,
+          state.streamingText,
+          event.run_id,
+          state.streamingReasoning,
+        )
         return {
           runStatus: 'FAILED',
           pendingApproval: null,
           streamingText: '',
+          streamingReasoning: '',
           timeline: appendEntry(flushed, {
             id: `error-${event.run_id}`,
             role: 'system',
@@ -1572,8 +1613,14 @@ function handleEvent(event: AgentEvent, set: SetState, get: GetState): void {
     case 'run.cancelled': {
       set((state) => ({
         runStatus: 'CANCELLED',
-        timeline: flushStreamingToTimeline(state.timeline, state.streamingText, event.run_id),
+        timeline: flushStreamingToTimeline(
+          state.timeline,
+          state.streamingText,
+          event.run_id,
+          state.streamingReasoning,
+        ),
         streamingText: '',
+        streamingReasoning: '',
         pendingApproval: null,
       }))
       break

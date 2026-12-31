@@ -80,6 +80,7 @@ export interface VramSnapshot {
 export type AgentEventType =
   | 'run.started'
   | 'step.started'
+  | 'reasoning.delta'
   | 'token.delta'
   | 'tool.proposed'
   | 'approval.required'
@@ -209,6 +210,7 @@ export interface TimelineEntry {
   id: string
   role: 'user' | 'assistant' | 'tool' | 'system'
   content: string
+  reasoning?: string
   toolCards: ToolCard[]
 }
 
