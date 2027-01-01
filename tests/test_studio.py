@@ -341,3 +341,28 @@ async def test_review_empty_sources_and_smoke_review_gate(tmp_path):
         assert smoke_ok.json()["status"] == "WAITING_APPROVAL"
         smoke_msg = bot.send_video_review.call_args.args[1]
         assert smoke_msg.startswith("[SMOKE TEST — DO NOT PUBLISH]\n")
+
+        notice = dict(
+            episode_id="ep2", folder="D:\\ai-studio\\episodes\\ep2\\assets\\",
+            filenames=["characters.png", "bg_001.png", "keyframe_001.png"],
+            resume_command=r".\.venv\Scripts\python.exe -m pipeline.runner --manual --resume ep2 --assets-cleaned",
+        )
+        bot._send = AsyncMock(return_value=True)
+        assert (await c.post("/api/studio/asset-cleanup", json=notice)).json() == {"sent": True}
+        channel, text = bot._send.call_args.args
+        assert channel == "13"
+        assert all(value in text for value in [notice["folder"], *notice["filenames"], notice["resume_command"]])
+        for change in [{"filenames": ["../evil.png"]}, {"resume_command": "run something else"}]:
+            assert (await c.post("/api/studio/asset-cleanup", json={**notice, **change})).status_code == 422
+        bot._send.assert_awaited_once()
+        doc = {**base, "episode_id": "dossier", "duration_sec": 115.25}
+        for endpoint in ("review", "decision"):
+            assert (await c.post("/api/studio/" + endpoint, json=doc)).status_code == 422
+        result = await c.post("/api/studio/longform-review", json=doc)
+        assert result.json()["status"] == "WAITING_APPROVAL"
+        assert r"series\dossier\exports\dossier_documentary.mp4" in bot.send_video_review.call_args.args[1]
+        short = {**doc, "duration_sec": 59.0}
+        assert studio.LongformReview(**short).digest() != studio.Review(**short).digest()
+        state.automation_scheduler.emergency_stopped = True
+        assert (await c.post("/api/studio/longform-review", json=doc)).status_code == 409
+        assert (await c.post("/api/studio/asset-cleanup", json=notice)).status_code == 409

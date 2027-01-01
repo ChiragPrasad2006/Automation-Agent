@@ -239,6 +239,9 @@ class DiscordBot:
     async def send_report(self, message: str):
         return await self._send(self.state.settings.discord_reports_channel_id, message)
 
+    async def send_studio_notice(self, message: str):
+        return await self._send(self.state.settings.discord_approvals_channel_id, message)
+
     async def send_video_review(self, digest: str, message: str):
         view = self._video_view(digest)
         await self._send(self.state.settings.discord_approvals_channel_id, message, view=view)
@@ -501,6 +504,9 @@ class DiscordBot:
                 await self.tree.sync(guild=guild)
 
             async def on_ready(self) -> None:
+                bot._ready.set()
+
+            async def on_resumed(self) -> None:
                 bot._ready.set()
 
             async def on_disconnect(self) -> None:

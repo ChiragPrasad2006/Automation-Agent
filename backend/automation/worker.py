@@ -264,7 +264,8 @@ class AutomationWorker:
         guard = build_guard(root)
         digest = hashlib.sha256()
         for folder, pattern in (("scripts", "episode_gate.py"), ("pipeline", "*.py"), ("workers", "*.py"),
-                                ("workflows", "*.json"), ("skills/viral-editing-playbook", "SKILL.md")):
+                                ("workflows", "*.json"), ("skills/viral-editing-playbook", "SKILL.md"),
+                                ("skills/omni-video-cookbook", "SKILL.md")):
             for path in sorted((root / folder).rglob(pattern)):
                 relative = path.relative_to(root).as_posix()
                 source = guard.resolve(relative, must_exist=True)
