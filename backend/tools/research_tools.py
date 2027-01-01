@@ -39,6 +39,13 @@ _ARTIFACT_ID_RE = re.compile(r"^research_[A-Za-z0-9_-]{1,64}$")
 _URL_RE = re.compile(r"https?://[^\s<>\"')\]]+")
 _PEP_RE = re.compile(r"\bPEP[\s-]?(\d{1,5})\b", re.IGNORECASE)
 _RFC_RE = re.compile(r"\bRFC[\s-]?(\d{1,5})\b", re.IGNORECASE)
+_META_ERROR_RE = re.compile(
+    r"UnsafeURLError|returned status for this invocation|HTTPStatusError|"
+    r"Traceback|Could not resolve hostname|page_not_fetched|tool_call|"
+    r"evidencelens\.pages\.dev|"
+    r"no primary evidence could be fetched|due to tool failure",
+    re.IGNORECASE,
+)
 
 ResearchDepth = Literal["fast", "quick", "standard", "deep"]
 
@@ -205,7 +212,11 @@ def compact_report(
                         "source_urls": [url] if url else [],
                     }
                 )
-        if not findings and brief.get("strongest_point"):
+        if (
+            not findings
+            and brief.get("strongest_point")
+            and not _META_ERROR_RE.search(str(brief["strongest_point"]))
+        ):
             findings.append(brief["strongest_point"])
 
     for gap in judge.get("open_gaps") or []:

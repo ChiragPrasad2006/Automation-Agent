@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -13,11 +14,14 @@ from backend.providers.gateway import ModelGateway, ProviderRouter
 from backend.providers.llama_manager import LlamaServerManager
 from backend.providers.resource_scheduler import Priority, ResourceDeferred
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/api/models", tags=["models"])
 
 
 class SwitchRequest(BaseModel):
     profile_id: str
+    allow_fallback: bool = False
 
 
 def require_loopback(request: Request) -> None:
@@ -83,33 +87,77 @@ async def switch_model(
     if profile is None:
         raise HTTPException(status_code=404, detail=f"Unknown profile '{payload.profile_id}'")
 
+    fallback_from: str | None = None
+    fallback_reason: str | None = None
+
     if profile.kind.value == "llama":
         scheduler = gateway.resource_scheduler
-        slot = None
-        try:
-            if scheduler:
-                slot = await scheduler.acquire(Priority.P1_INTERACTIVE, profile.id, True)
-            gateway.check_capacity(profile)
-            status = manager.status
-            if not status.running or status.profile_id != profile.id:
-                status = await manager.swap(profile)
-        except ResourceDeferred as exc:
-            raise HTTPException(status_code=503, detail=exc.reason) from exc
-        except (OSError, ValueError, RuntimeError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        finally:
-            if slot is not None:
-                await scheduler.release(slot)
-        if not status.running:
+        chain = [payload.profile_id]
+        last_reason: str | None = None
+        last_status = None
+        idx = 0
+        while idx < len(chain):
+            candidate_id = chain[idx]
+            idx += 1
+            candidate = gateway.profiles[candidate_id]
+            slot = None
+            try:
+                if scheduler:
+                    slot = await scheduler.acquire(Priority.P1_INTERACTIVE, candidate.id, True)
+                gateway.check_capacity(candidate)
+                status = manager.status
+                if not status.running or status.profile_id != candidate.id:
+                    status = await manager.swap(candidate)
+            except ResourceDeferred as exc:
+                last_reason = exc.reason
+                logger.warning("Model switch deferred for %s: %s", candidate.id, exc.reason)
+                fallback_id = candidate.fallback_profile_id if payload.allow_fallback else ""
+                if (
+                    fallback_id
+                    and fallback_id in gateway.profiles
+                    and fallback_id not in chain
+                    and gateway.profiles[fallback_id].kind.value == "llama"
+                ):
+                    fallback_from = payload.profile_id
+                    fallback_reason = exc.reason
+                    logger.info("Falling back from %s to %s: %s", candidate.id, fallback_id, exc.reason)
+                    chain.append(fallback_id)
+                    continue
+                raise HTTPException(status_code=503, detail=exc.reason) from exc
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            finally:
+                if slot is not None:
+                    await scheduler.release(slot)
+            if not status.running:
+                last_status = status
+                last_reason = status.error or "llama-server failed to start"
+                logger.warning("Model switch failed for %s: %s", candidate.id, last_reason)
+                fallback_id = candidate.fallback_profile_id if payload.allow_fallback else ""
+                if (
+                    fallback_id
+                    and fallback_id in gateway.profiles
+                    and fallback_id not in chain
+                    and gateway.profiles[fallback_id].kind.value == "llama"
+                ):
+                    fallback_from = payload.profile_id
+                    fallback_reason = last_reason
+                    logger.info("Falling back from %s to %s: %s", candidate.id, fallback_id, last_reason)
+                    chain.append(fallback_id)
+                    continue
+                raise HTTPException(status_code=503, detail=last_reason)
+            profile = candidate
+            break
+        else:
             raise HTTPException(
                 status_code=503,
-                detail=status.error or "llama-server failed to start",
+                detail=(last_status.error if last_status else last_reason) or "llama-server failed to start",
             )
     else:
         router_.invalidate(profile.id)
         status = manager.status
 
-    return {
+    response: dict[str, Any] = {
         "switched": True,
         "profile_id": profile.id,
         "label": profile.label,
@@ -123,3 +171,7 @@ async def switch_model(
             "log_path": status.log_path,
         },
     }
+    if fallback_from:
+        response["fallback_from"] = fallback_from
+        response["fallback_reason"] = fallback_reason
+    return response

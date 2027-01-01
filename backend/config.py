@@ -47,7 +47,9 @@ class ModelProfile(BaseModel):
     max_output_tokens: int | None = Field(default=None, ge=1)
     thinking_budget_tokens: int | None = Field(default=None, ge=0)
     min_free_ram_mb: int = Field(default=0, ge=0)
+    resident_min_free_ram_mb: int = Field(default=1024, ge=0)
     min_free_vram_mb: int = Field(default=0, ge=0)
+    max_post_load_swap_growth_mb: int = Field(default=0, ge=0)
     fallback_profile_id: str = ""
     fallbacks: list[str] = Field(default_factory=list)
 
@@ -336,7 +338,9 @@ def load_profiles(settings: Settings) -> dict[str, ModelProfile]:
             max_output_tokens=entry.get("max_output_tokens"),
             thinking_budget_tokens=entry.get("thinking_budget_tokens"),
             min_free_ram_mb=entry.get("min_free_ram_mb", 0),
+            resident_min_free_ram_mb=entry.get("resident_min_free_ram_mb", 1024),
             min_free_vram_mb=entry.get("min_free_vram_mb", 0),
+            max_post_load_swap_growth_mb=entry.get("max_post_load_swap_growth_mb", 0),
             fallback_profile_id=entry.get("fallback_profile_id", ""),
             fallbacks=[str(f) for f in (entry.get("fallbacks") or [])],
         )

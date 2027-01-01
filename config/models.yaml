@@ -221,7 +221,9 @@ profiles:
   max_output_tokens: 8192
   thinking_budget_tokens: 4096
   min_free_ram_mb: 9500
+  resident_min_free_ram_mb: 512
   min_free_vram_mb: 6500
+  max_post_load_swap_growth_mb: 1024
   fallback_profile_id: qwen35_9b_q8_86k
 - id: glm47_flash_iq4xs
   label: GLM 4.7 Flash IQ4_XS (RAM offload, 16K)

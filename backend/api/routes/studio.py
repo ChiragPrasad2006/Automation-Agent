@@ -19,7 +19,8 @@ class Review(BaseModel):
     title: str = Field(min_length=1, max_length=100)
     hashtags: list[str] = Field(max_length=20)
     description: str = Field(max_length=800)
-    primary_sources: list[str] = Field(min_length=1, max_length=5)
+    primary_sources: list[str] = Field(max_length=5)
+    secondary_sources: list[str] = Field(default_factory=list, max_length=5)
     summary: str = Field(min_length=1, max_length=500)
     duration_sec: float = Field(ge=15, le=60, allow_inf_nan=False)
     untrusted_external_data: Literal[True]
@@ -28,6 +29,10 @@ class Review(BaseModel):
         return hashlib.sha256(
             json.dumps(self.model_dump(), sort_keys=True).encode()
         ).hexdigest()
+
+
+class SmokeReview(Review):
+    duration_sec: float = Field(ge=0.1, le=60, allow_inf_nan=False)
 
 
 class Report(BaseModel):
@@ -64,22 +69,31 @@ async def decision(request: Request, payload: Review):
     return {"status": row["status"], "digest": row["digest"]}
 
 
-@router.post("/review")
-async def review(request: Request, payload: Review):
+async def _submit_review(request: Request, payload: Review, *, smoke: bool = False):
     state = request.app.state
     if (await status(request))["stopped"]:
         raise HTTPException(409, "Emergency stop")
     digest = payload.digest()
+    if payload.primary_sources:
+        sources_section = "Sources\n" + "\n".join(payload.primary_sources)
+    elif payload.secondary_sources:
+        sources_section = (
+            "Secondary sources (no Tier 1 primary source)\n"
+            + "\n".join(payload.secondary_sources)
+        )
+    else:
+        sources_section = "Sources\n(none — original format lane)"
+    header = "[SMOKE TEST — DO NOT PUBLISH]\n" if smoke else ""
     message = (
-        f"Publish to YouTube Shorts and Instagram Reels?\n"
+        f"{header}Publish to YouTube Shorts and Instagram Reels?\n"
         f"Preview D:\\ai-studio\\episodes\\{payload.episode_id}\\exports\\{payload.episode_id}_short.mp4\n"
         f"1080×1920 • {payload.duration_sec:.3f}s • video + audio • SHA256 {payload.sha256}\n"
         f"Untrusted story and metadata\n{payload.title}\n{payload.description}\n"
         + " ".join(payload.hashtags)
         + "\n"
         + payload.summary
-        + "\nSources\n"
-        + "\n".join(payload.primary_sources)
+        + "\n"
+        + sources_section
     )
     if len(message) > 3900:
         raise HTTPException(422, "Review too long for one Discord card")
@@ -93,4 +107,17 @@ async def review(request: Request, payload: Review):
         if not message_id:
             raise HTTPException(503, "Review was not delivered")
         await state.repository.mark_video_sent(digest, message_id)
+    if smoke:
+        row = await state.repository.video_review(digest)
+        return {"status": row["status"], "digest": row["digest"]}
     return await decision(request, payload)
+
+
+@router.post("/review")
+async def review(request: Request, payload: Review):
+    return await _submit_review(request, payload, smoke=False)
+
+
+@router.post("/smoke-review")
+async def smoke_review(request: Request, payload: SmokeReview):
+    return await _submit_review(request, payload, smoke=True)

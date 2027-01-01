@@ -55,7 +55,10 @@ def test_studio_profile():
     profile = load_profiles(Settings(_env_file=None))["qwen35_35b_a3b_think_32k"]
     assert profile.args.count("--n-cpu-moe") == 1
     assert profile.args[profile.args.index("--n-cpu-moe") + 1] == "29"
+    assert profile.no_mmap is True
     assert (profile.min_free_ram_mb, profile.min_free_vram_mb) == (9500, 6500)
+    assert profile.resident_min_free_ram_mb == 512
+    assert profile.max_post_load_swap_growth_mb == 1024
     assert profile.fallback_profile_id == "qwen35_9b_q8_86k"
 
 
@@ -181,3 +184,160 @@ async def test_pinned_studio_dispatch_and_utc(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="changed"):
         await target._studio(job, "test", output)
     assert target.runner.run_async.await_count == 1
+
+
+async def test_model_switch_allow_fallback_on_deferred():
+    from backend.providers.resource_scheduler import ResourceDeferred
+
+    profiles = load_profiles(Settings(_env_file=None))
+    primary = profiles["qwen35_35b_a3b_think_32k"]
+    fallback = profiles["qwen35_9b_q8_86k"]
+
+    def check_capacity(profile):
+        if profile.id == primary.id:
+            raise ResourceDeferred("qwen35_35b_a3b_think_32k: 8090 MB free RAM, need 9500 MB")
+
+    async def swap(profile):
+        return SimpleNamespace(
+            running=True,
+            profile_id=profile.id,
+            pid=4321,
+            health="running",
+            base_url="http://127.0.0.1:8081",
+            error=None,
+            log_path=None,
+        )
+
+    app = app_for_test()
+    app.state.gateway = SimpleNamespace(
+        profiles=profiles,
+        resource_scheduler=None,
+        check_capacity=check_capacity,
+    )
+    app.state.router = SimpleNamespace(invalidate=Mock())
+    app.state.llama_manager = SimpleNamespace(
+        stop=AsyncMock(),
+        status=SimpleNamespace(running=False, profile_id=""),
+        swap=AsyncMock(side_effect=swap),
+    )
+    app.state.settings = Settings(_env_file=None)
+
+    async with client(app) as c:
+        strict = await c.post("/api/models/switch", json={"profile_id": primary.id})
+        assert strict.status_code == 503
+        assert "8090 MB free RAM" in strict.json()["detail"]
+        app.state.llama_manager.swap.assert_not_awaited()
+
+        relaxed = await c.post(
+            "/api/models/switch",
+            json={"profile_id": primary.id, "allow_fallback": True},
+        )
+        assert relaxed.status_code == 200
+        body = relaxed.json()
+        assert body["profile_id"] == fallback.id
+        assert body["fallback_from"] == primary.id
+        assert "8090 MB free RAM" in body["fallback_reason"]
+        assert body["llama_status"]["running"] is True
+        app.state.llama_manager.swap.assert_awaited_once_with(fallback)
+
+
+async def test_35b_resident_ram_floor_and_swap_delta_guard(tmp_path, monkeypatch):
+    import asyncio
+    from backend.providers.llama_manager import LlamaServerManager, _RunningServer
+    from backend.providers.resource_scheduler import ResourceDeferred, ResourceScheduler
+
+    profile = load_profiles(Settings(_env_file=None))["qwen35_35b_a3b_think_32k"]
+    ram = 910
+    swap = 200
+    resources = ResourceScheduler(
+        free_ram_probe=lambda: ram,
+        free_vram_probe=lambda: 7000,
+        swap_used_probe=lambda: swap,
+    )
+    # 910 MB free passes the 512 MB resident startup floor (previously aborted at 1024 MB).
+    resources.require_capacity(profile, resident=True)
+    ram = 400
+    with pytest.raises(ResourceDeferred):
+        resources.require_capacity(profile, resident=True)
+
+    ram = 10000
+    manager = LlamaServerManager(tmp_path, resources=resources, poll_interval=0.01)
+    job = Mock()
+    monkeypatch.setattr(manager, "build_command", lambda p: ["mock-server"])
+    monkeypatch.setattr(
+        manager, "_launch", AsyncMock(return_value=_RunningServer(profile, 1, job=job))
+    )
+    monkeypatch.setattr(manager, "wait_for_health", AsyncMock(return_value=True))
+    assert (await manager.start(profile)).running
+    # Small swap wobble stays up; rapid post-load swap growth triggers unload.
+    swap = 400
+    await asyncio.sleep(0.03)
+    assert manager.status.running
+    swap = 1500
+    await asyncio.wait_for(manager._monitor, timeout=2)
+    assert not manager.status.running
+    assert "post-load swap grew" in (manager.status.error or "")
+    job.terminate.assert_called_once()
+    job.close.assert_called_once()
+
+
+async def test_review_empty_sources_and_smoke_review_gate(tmp_path):
+    app = app_for_test()
+    state = app.state
+    db = tmp_path / "test.db"
+    await init_db(db)
+    state.repository = Repository(str(db))
+    state.desktop_manager = SimpleNamespace(
+        get_status=AsyncMock(
+            return_value=SimpleNamespace(killed=False, status="stopped")
+        )
+    )
+    state.automation_scheduler = SimpleNamespace(emergency_stopped=False)
+    state.settings = SimpleNamespace(
+        allowed_discord_user_id="11",
+        allowed_discord_guild_id="12",
+        discord_approvals_channel_id="13",
+    )
+    bot = state.discord_bot = DiscordBot(state)
+    bot._ready.set()
+    bot.send_video_review = AsyncMock(return_value="21")
+    base = dict(
+        episode_id="ep_tier",
+        sha256="b" * 64,
+        title="Tiered Video",
+        hashtags=["#short"],
+        description="desc",
+        primary_sources=[],
+        summary="original story",
+        duration_sec=18.0,
+        untrusted_external_data=True,
+    )
+    async with client(app) as c:
+        ok = await c.post("/api/studio/review", json=base)
+        assert ok.status_code == 200
+        assert ok.json()["status"] == "WAITING_APPROVAL"
+        sent_msg = bot.send_video_review.call_args.args[1]
+        assert "(none — original format lane)" in sent_msg
+
+        sec_payload = {
+            **base,
+            "episode_id": "ep_sec",
+            "sha256": "c" * 64,
+            "secondary_sources": ["https://news.example/a", "https://report.example/b"],
+        }
+        sec_ok = await c.post("/api/studio/review", json=sec_payload)
+        assert sec_ok.status_code == 200
+        sec_msg = bot.send_video_review.call_args.args[1]
+        assert "Secondary sources" in sec_msg
+        assert "https://news.example/a" in sec_msg
+        assert "https://report.example/b" in sec_msg
+        assert "(none — original format lane)" not in sec_msg
+
+        smoke_payload = {**base, "episode_id": "ep_smoke", "duration_sec": 5.312}
+        assert (await c.post("/api/studio/review", json=smoke_payload)).status_code == 422
+        assert (await c.post("/api/studio/decision", json=smoke_payload)).status_code == 422
+        smoke_ok = await c.post("/api/studio/smoke-review", json=smoke_payload)
+        assert smoke_ok.status_code == 200
+        assert smoke_ok.json()["status"] == "WAITING_APPROVAL"
+        smoke_msg = bot.send_video_review.call_args.args[1]
+        assert smoke_msg.startswith("[SMOKE TEST — DO NOT PUBLISH]\n")

@@ -193,10 +193,23 @@ class LlamaServerManager:
             pid = self._current.pid
             try:
                 healthy = await self.wait_for_health(profile, timeout=self.health_timeout)
-                if healthy and (profile.min_free_ram_mb or profile.min_free_vram_mb):
+                if healthy and (
+                    profile.min_free_ram_mb
+                    or profile.min_free_vram_mb
+                    or profile.max_post_load_swap_growth_mb
+                ):
                     self.resources.require_capacity(profile, resident=True)
-                    self._monitor = asyncio.create_task(self._watch_capacity(self._current))
-            except BaseException:
+                    baseline_swap_mb = self.resources.swap_used_mb()
+                    self._monitor = asyncio.create_task(
+                        self._watch_capacity(self._current, baseline_swap_mb)
+                    )
+            except BaseException as exc:
+                if isinstance(exc, ResourceDeferred):
+                    logger.warning(
+                        "Stopping llama-server for %s during startup: %s",
+                        profile.id,
+                        exc.reason,
+                    )
                 await self._stop_unlocked()
                 raise
             if not healthy:
@@ -209,6 +222,7 @@ class LlamaServerManager:
                 error = f"llama-server did not become healthy within {self.health_timeout:.0f}s"
                 if tail:
                     error = f"{error}: {tail}"
+                logger.warning("llama-server startup failed for %s: %s", profile.id, error)
                 await self._stop_unlocked()
                 return LlamaServerStatus(
                     profile_id=profile.id, pid=pid, health="failed", error=error,
@@ -216,8 +230,10 @@ class LlamaServerManager:
                 )
             return self.status
 
-    async def _watch_capacity(self, server: _RunningServer) -> None:
-        """Unload the guarded instance if headroom disappears between requests."""
+    async def _watch_capacity(
+        self, server: _RunningServer, baseline_swap_mb: int | None = None
+    ) -> None:
+        """Unload the guarded instance if headroom disappears or swap grows post-load."""
         while self._current is server:
             await asyncio.sleep(self.poll_interval)
             async with self._lock:
@@ -225,6 +241,7 @@ class LlamaServerManager:
                     return
                 try:
                     self.resources.require_capacity(server.profile, resident=True)
+                    self.resources.check_swap_growth(server.profile, baseline_swap_mb)
                 except ResourceDeferred as exc:
                     self._pressure_error = f"Unloaded model due to memory pressure: {exc.reason}"
                     logger.warning("%s", self._pressure_error)

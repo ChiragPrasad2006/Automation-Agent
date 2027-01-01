@@ -90,12 +90,14 @@ class ResourceScheduler:
         vram_threshold_mb: int = 2048,
         free_vram_probe: Callable[[], int | None] | None = None,
         free_ram_probe: Callable[[], int | None] | None = None,
+        swap_used_probe: Callable[[], int | None] | None = None,
     ) -> None:
         self.local_slots = max(1, int(local_slots))
         self.cloud_slots = max(1, int(cloud_slots))
         self.vram_threshold_mb = int(vram_threshold_mb)
         self._free_vram_probe = free_vram_probe
         self._free_ram_probe = free_ram_probe or (lambda: psutil.virtual_memory().available // 2**20)
+        self._swap_used_probe = swap_used_probe or (lambda: psutil.swap_memory().used // 2**20)
         self._waiters: list[_Waiter] = []
         self._sequence = 0
         self._local_active = 0
@@ -127,6 +129,13 @@ class ResourceScheduler:
             logger.debug("RAM probe failed: %s", exc)
             return None
 
+    def swap_used_mb(self) -> int | None:
+        try:
+            return int(self._swap_used_probe())
+        except Exception as exc:
+            logger.debug("Swap probe failed: %s", exc)
+            return None
+
     def require_capacity(self, profile: ModelProfile, *, resident: bool = False) -> None:
         """Fail closed on unknown telemetry for explicitly memory-guarded profiles."""
         if not (profile.min_free_ram_mb or profile.min_free_vram_mb):
@@ -134,16 +143,29 @@ class ResourceScheduler:
         ram, vram = self.free_ram_mb(), self.free_vram_mb()
         # A loaded model already owns its weights. Keep operating headroom
         # without charging the entire allocation again on each generation.
+        ram_floor = min(profile.resident_min_free_ram_mb or 1024, profile.min_free_ram_mb)
+        headroom = min(1024, profile.resident_min_free_ram_mb or 1024)
         for name, free, minimum in (
-            ("RAM", ram, min(1024, profile.min_free_ram_mb) if resident else profile.min_free_ram_mb),
+            ("RAM", ram, ram_floor if resident else profile.min_free_ram_mb),
             ("VRAM", vram, min(256, profile.min_free_vram_mb) if resident else profile.min_free_vram_mb),
         ):
             if minimum and (free is None or free < minimum):
                 raise ResourceDeferred(f"{profile.id}: {free} MB free {name}, need {minimum} MB")
         if not resident and profile.no_mmap and profile.model_path and ram is not None and vram is not None:
             model = Path(profile.model_path)
-            if model.is_file() and model.stat().st_size > (ram + vram - 1024) * 2**20:
+            if model.is_file() and model.stat().st_size > (ram + vram - headroom) * 2**20:
                 raise ResourceDeferred(f"{profile.id}: GGUF plus headroom exceeds free RAM and VRAM")
+
+    def check_swap_growth(self, profile: ModelProfile, baseline_swap_mb: int | None) -> None:
+        """Guard NVMe endurance by aborting only on rapid post-load swap growth."""
+        limit = profile.max_post_load_swap_growth_mb
+        if not limit or baseline_swap_mb is None:
+            return
+        current = self.swap_used_mb()
+        if current is not None and (current - baseline_swap_mb) > limit:
+            raise ResourceDeferred(
+                f"{profile.id}: post-load swap grew +{current - baseline_swap_mb} MB (limit {limit} MB)"
+            )
 
     def _vram_allows(self, priority: Priority) -> tuple[bool, str]:
         """Whether a background request may take a local slot right now."""
